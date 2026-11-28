@@ -198,15 +198,28 @@ def test_disabling_account_stops_access_and_refresh():
     assert client.post("/auth/refresh", json={"refresh_token": member["refresh_token"]}).status_code == 401
 
 
-def test_production_redis_failure_is_fail_closed_for_token_version(monkeypatch: pytest.MonkeyPatch):
-    # Models an external Redis outage; source is the owner-approved production fail-closed requirement.
+def test_auth_uses_db_token_version_when_redis_is_completely_unavailable(monkeypatch: pytest.MonkeyPatch):
+    # Models a complete Redis outage; source is the revised manager decision that PostgreSQL
+    # is the source of truth for auth invalidation while Redis remains optional for limiters.
     email, _ = _register("redis-fail-closed")
     tokens = _login(email)
+    changed = client.post(
+        "/auth/change-password",
+        headers=_auth(tokens["access_token"]),
+        json={"current_password": PASSWORD, "new_password": "Madar!RedisDown2026"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert client.post("/auth/login", json={"email": email, "password": "Madar!RedisDown2026"}).status_code == 200
     monkeypatch.setattr(main, "ENVIRONMENT", "production")
     monkeypatch.setattr(main, "rds", None)
-    response = client.get("/suppliers", headers=_auth(tokens["access_token"]))
-    assert response.status_code == 503
-    assert response.json()["detail"] == "AUTH_TEMPORARILY_UNAVAILABLE"
+    monkeypatch.setattr(
+        main,
+        "_token_version_key",
+        lambda _user_id: pytest.fail("auth must not read auth-token-version from Redis"),
+        raising=False,
+    )
+    old_access = client.get("/suppliers", headers=_auth(tokens["access_token"]))
+    assert old_access.status_code == 401, old_access.text
 
 
 def test_patch_user_is_tenant_scoped_and_unknown_cross_tenant_is_404():

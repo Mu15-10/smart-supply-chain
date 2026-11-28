@@ -504,47 +504,13 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
-def _token_version_key(user_id: str) -> str:
-    return f"auth-token-version:{user_id}"
-
-
 def _current_token_version(user_id: str) -> tuple[int, bool]:
-    """Return (version, active), preferring Redis and falling back to the database."""
-    cached: str | None = None
-    try:
-        if redis_available():
-            cached = rds.get(_token_version_key(user_id)) if rds else None
-    except HTTPException:
-        raise
-    except (RedisError, OSError, ValueError, TypeError):
-        if ENVIRONMENT == "production":
-            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
-        logger.warning("Redis token-version read failed; falling back to database")
+    """Return (version, active) from PostgreSQL, the auth invalidation source of truth."""
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.id == user_id))
         if user is None:
             raise HTTPException(401, "UNAUTHENTICATED") from None
-        if cached is not None:
-            return int(cached), user.is_active
-        version = user.token_version
-    try:
-        if rds and redis_available():
-            rds.set(_token_version_key(user_id), str(version))
-    except (RedisError, OSError, ValueError, TypeError):
-        if ENVIRONMENT == "production":
-            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
-        logger.warning("Redis token-version cache write failed")
-    return version, user.is_active
-
-
-def _cache_token_version(user_id: str, version: int) -> None:
-    try:
-        if rds and redis_available():
-            rds.set(_token_version_key(user_id), str(version))
-    except (RedisError, OSError, ValueError, TypeError):
-        if ENVIRONMENT == "production":
-            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
-        logger.warning("Redis token-version cache write failed")
+        return user.token_version, user.is_active
 
 
 def _bump_token_version(db: Session, user: User, reason: str) -> int:
@@ -555,7 +521,6 @@ def _bump_token_version(db: Session, user: User, reason: str) -> int:
     )
     emit(db, user.tenant_id, f"security.{reason}", user.id, {"tokenVersion": user.token_version})
     db.commit()
-    _cache_token_version(user.id, user.token_version)
     return user.token_version
 
 
@@ -578,8 +543,14 @@ def auth(request: Request):
         current_version, active = _current_token_version(str(claims["sub"]))
         if not active or int(claims["tv"]) != current_version:
             raise HTTPException(401, "UNAUTHENTICATED") from None
-        if redis_available() and rds.get(f"jwt-deny:{claims['jti']}"):
-            raise HTTPException(401, "UNAUTHENTICATED") from None
+        try:
+            if rds and rds.get(f"jwt-deny:{claims['jti']}"):
+                raise HTTPException(401, "UNAUTHENTICATED") from None
+        except HTTPException:
+            raise
+        except (RedisError, OSError, ValueError, TypeError):
+            # Redis is an optional deny-list accelerator; PostgreSQL remains authoritative for auth.
+            logger.warning("Redis JWT deny-list read failed; continuing with database auth")
         request.state.auth_claims = claims
         return claims
     except HTTPException:
