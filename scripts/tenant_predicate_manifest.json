@@ -21,6 +21,41 @@
     "expression": "User.tenant_id == row.tenant_id"
   },
   {
+    "id": "backend/app/main.py::change_password::1",
+    "path": "backend/app/main.py",
+    "function": "change_password",
+    "ordinal": 1,
+    "expression": "User.tenant_id == claims[\"tenant_id\"]"
+  },
+  {
+    "id": "backend/app/main.py::logout_all::1",
+    "path": "backend/app/main.py",
+    "function": "logout_all",
+    "ordinal": 1,
+    "expression": "User.tenant_id == claims[\"tenant_id\"]"
+  },
+  {
+    "id": "backend/app/main.py::list_users::1",
+    "path": "backend/app/main.py",
+    "function": "list_users",
+    "ordinal": 1,
+    "expression": "User.tenant_id == c[\"tenant_id\"]"
+  },
+  {
+    "id": "backend/app/main.py::patch_user::1",
+    "path": "backend/app/main.py",
+    "function": "patch_user",
+    "ordinal": 1,
+    "expression": "User.tenant_id == c[\"tenant_id\"]"
+  },
+  {
+    "id": "backend/app/main.py::patch_user::2",
+    "path": "backend/app/main.py",
+    "function": "patch_user",
+    "ordinal": 2,
+    "expression": "User.tenant_id == c[\"tenant_id\"]"
+  },
+  {
     "id": "backend/app/main.py::suppliers::1",
     "path": "backend/app/main.py",
     "function": "suppliers",
