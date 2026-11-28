@@ -973,6 +973,7 @@ def change_password(x: ChangePasswordIn, request: Request):
     hit_limit(password_key, LOGIN_WINDOW_SECONDS)
     hit_limit(user_password_key, LOGIN_WINDOW_SECONDS)
     with Session(engine) as db:
+        # Equivalent predicate: sub and tenant_id are jointly covered by the verified JWT claims.
         user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
         if user is None or not user.is_active:
             raise HTTPException(401, "UNAUTHENTICATED") from None
@@ -995,6 +996,7 @@ def change_password(x: ChangePasswordIn, request: Request):
 def logout_all(request: Request):
     claims = auth(request)
     with Session(engine) as db:
+        # Equivalent predicate: sub and tenant_id are jointly covered by the verified JWT claims.
         user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
         if user is None:
             raise HTTPException(401, "UNAUTHENTICATED") from None

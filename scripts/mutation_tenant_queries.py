@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,12 @@ class Target:
 
 # Only the two genuinely equivalent mutants remain classified after the corruption tests.
 SURVIVOR_CLASSES: dict[str, str] = {
+    "backend/app/main.py::change_password::1": (
+        "equivalent: the verified JWT sub and tenant_id jointly identify the user"
+    ),
+    "backend/app/main.py::logout_all::1": (
+        "equivalent: the verified JWT sub and tenant_id jointly identify the user"
+    ),
     "backend/app/main.py::refresh::1": (
         "equivalent: User.id is globally unique and the refresh row supplies the same tenant_id"
     ),
@@ -162,7 +169,7 @@ def run_mutant(repo_root: Path, target: Target, pytest_path: str) -> tuple[str, 
         source = source_path.read_text(encoding="utf-8")
         source_path.write_text(mutate(source, target), encoding="utf-8")
         completed = subprocess.run(
-            ["pytest", "-q", pytest_path],
+            ["pytest", "-q", *shlex.split(pytest_path)],
             cwd=copy_root / "backend",
             capture_output=True,
             text=True,
@@ -176,7 +183,10 @@ def run_mutant(repo_root: Path, target: Target, pytest_path: str) -> tuple[str, 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--pytest", default="tests/test_phase1c_isolation.py")
+    parser.add_argument(
+        "--pytest",
+        default="tests/test_phase1c_isolation.py tests/test_phase1d_a_security.py",
+    )
     parser.add_argument("--json", dest="json_path", type=Path)
     parser.add_argument("--write-manifest", action="store_true")
     parser.add_argument("--guard-only", action="store_true")

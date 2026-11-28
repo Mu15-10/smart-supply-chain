@@ -295,6 +295,22 @@ def test_patch_user_is_tenant_scoped_and_unknown_cross_tenant_is_404():
     assert client.post("/auth/login", json={"email": other_email, "password": PASSWORD}).status_code == 200
 
 
+def test_list_users_is_tenant_scoped_and_hides_other_ids_emails():
+    # Models a real cross-tenant collection read; source is the manager's BOLA requirement
+    # that ids, emails, and counts from another tenant are not exposed.
+    own_email, own_data = _register("list-users-own")
+    own = _login(own_email)
+    other_email, other = _register("list-users-other")
+    response = client.get("/users", headers=_auth(own["access_token"]))
+    assert response.status_code == 200, response.text
+    body = response.json()["data"]
+    assert body
+    assert all(user["tenant_id"] == own_data["tenant_id"] for user in body)
+    assert own_email in response.text
+    assert other_email not in response.text
+    assert other["id"] not in {user["id"] for user in body}
+
+
 @pytest.mark.postgres
 def test_last_admin_cannot_be_removed_by_concurrent_role_changes():
     # Models two real PostgreSQL requests racing in the same tenant; source is the manager's
