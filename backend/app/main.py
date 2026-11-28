@@ -1,3 +1,5 @@
+import base64
+import binascii
 import hashlib
 import hmac
 import ipaddress
@@ -6,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -14,9 +17,10 @@ from typing import Literal
 
 import jwt
 import redis
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 from pymongo import MongoClient
 from pymongo.database import Database
@@ -59,7 +63,9 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), index=True)
     display_name: Mapped[str] = mapped_column(String(200))
     password_hash: Mapped[str] = mapped_column(String(255))
-    roles: Mapped[list] = mapped_column(JSON, default=lambda: ["viewer"])
+    roles: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["viewer"])
+    token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
 
 
 class RefreshToken(Base):
@@ -181,8 +187,77 @@ class Invitation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
 
 
-pwd = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
-DUMMY_PASSWORD_HASH = pwd.hash(secrets.token_urlsafe(32))
+password_hasher = PasswordHasher(
+    time_cost=settings.argon2_time_cost,
+    memory_cost=settings.argon2_memory_cost_kib,
+    parallelism=settings.argon2_parallelism,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
+password_hash_semaphore = threading.BoundedSemaphore(settings.password_hash_concurrency)
+
+
+def _argon2_hash(value: str) -> str:
+    with password_hash_semaphore:
+        return password_hasher.hash(value)
+
+
+def _legacy_b64decode(value: str) -> bytes:
+    normalized = value.replace(".", "+")
+    normalized += "=" * (-len(normalized) % 4)
+    return base64.b64decode(normalized, altchars=b"./", validate=True)
+
+
+def _verify_legacy_pbkdf2(value: str, encoded: str) -> bool:
+    try:
+        scheme, rounds_text, salt_text, digest_text = encoded.split("$", 4)[1:]
+        if scheme != "pbkdf2-sha256":
+            return False
+        rounds = int(rounds_text)
+        salt = _legacy_b64decode(salt_text)
+        expected = _legacy_b64decode(digest_text)
+        actual = hashlib.pbkdf2_hmac("sha256", value.encode(), salt, rounds, dklen=len(expected))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError, binascii.Error):
+        return False
+
+
+def _verify_password(value: str, encoded: str) -> tuple[bool, bool]:
+    """Return (valid, needs_upgrade), including the pre-1-d PBKDF2 format."""
+    if encoded.startswith("$argon2id$"):
+        try:
+            with password_hash_semaphore:
+                valid = password_hasher.verify(encoded, value)
+            return valid, valid and password_hasher.check_needs_rehash(encoded)
+        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return False, False
+    if encoded.startswith("$pbkdf2-sha256$"):
+        return _verify_legacy_pbkdf2(value, encoded), True
+    return False, False
+
+
+DUMMY_PASSWORD_HASH = _argon2_hash(secrets.token_urlsafe(32))
+
+
+def _access_token(user: User, now: datetime | None = None) -> str:
+    issued_at = now or datetime.now(UTC)
+    return jwt.encode(
+        {
+            "sub": user.id,
+            "tenant_id": user.tenant_id,
+            "roles": user.roles,
+            "tv": user.token_version,
+            "jti": str(uuid.uuid4()),
+            "iss": "madar-auth",
+            "aud": "madar-api",
+            "exp": issued_at + timedelta(minutes=ACCESS_TOKEN_MINUTES),
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+
+
 LOGIN_MAX_PER_IP = settings.login_max_per_ip
 LOGIN_MAX_PER_ACCOUNT_IP = settings.login_max_per_account_ip
 LOGIN_WINDOW_SECONDS = settings.login_window_seconds
@@ -429,6 +504,61 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
+def _token_version_key(user_id: str) -> str:
+    return f"auth-token-version:{user_id}"
+
+
+def _current_token_version(user_id: str) -> tuple[int, bool]:
+    """Return (version, active), preferring Redis and falling back to the database."""
+    cached: str | None = None
+    try:
+        if redis_available():
+            cached = rds.get(_token_version_key(user_id)) if rds else None
+    except HTTPException:
+        raise
+    except (RedisError, OSError, ValueError, TypeError):
+        if ENVIRONMENT == "production":
+            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
+        logger.warning("Redis token-version read failed; falling back to database")
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.id == user_id))
+        if user is None:
+            raise HTTPException(401, "UNAUTHENTICATED") from None
+        if cached is not None:
+            return int(cached), user.is_active
+        version = user.token_version
+    try:
+        if rds and redis_available():
+            rds.set(_token_version_key(user_id), str(version))
+    except (RedisError, OSError, ValueError, TypeError):
+        if ENVIRONMENT == "production":
+            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
+        logger.warning("Redis token-version cache write failed")
+    return version, user.is_active
+
+
+def _cache_token_version(user_id: str, version: int) -> None:
+    try:
+        if rds and redis_available():
+            rds.set(_token_version_key(user_id), str(version))
+    except (RedisError, OSError, ValueError, TypeError):
+        if ENVIRONMENT == "production":
+            raise HTTPException(503, "AUTH_TEMPORARILY_UNAVAILABLE") from None
+        logger.warning("Redis token-version cache write failed")
+
+
+def _bump_token_version(db: Session, user: User, reason: str) -> int:
+    now = datetime.now(UTC)
+    user.token_version += 1
+    db.query(RefreshToken).filter(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None)).update(
+        {"revoked_at": now}, synchronize_session=False
+    )
+    emit(db, user.tenant_id, f"security.{reason}", user.id, {"tokenVersion": user.token_version})
+    db.commit()
+    _cache_token_version(user.id, user.token_version)
+    return user.token_version
+
+
 def auth(request: Request):
     cached_claims = getattr(request.state, "auth_claims", None)
     if cached_claims is not None:
@@ -443,8 +573,11 @@ def auth(request: Request):
             algorithms=["HS256"],
             audience="madar-api",
             issuer="madar-auth",
-            options={"require": ["sub", "tenant_id", "roles", "exp", "iss", "aud", "jti"]},
+            options={"require": ["sub", "tenant_id", "roles", "tv", "exp", "iss", "aud", "jti"]},
         )
+        current_version, active = _current_token_version(str(claims["sub"]))
+        if not active or int(claims["tv"]) != current_version:
+            raise HTTPException(401, "UNAUTHENTICATED") from None
         if redis_available() and rds.get(f"jwt-deny:{claims['jti']}"):
             raise HTTPException(401, "UNAUTHENTICATED") from None
         request.state.auth_claims = claims
@@ -544,6 +677,16 @@ class Register(StrictInputModel):
 class Login(StrictInputModel):
     email: EmailStr
     password: str = Field(max_length=128)
+
+
+class ChangePasswordIn(StrictInputModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class UserPatch(StrictInputModel):
+    role: Literal["admin", "purchasing", "inventory", "viewer"] | None = None
+    is_active: bool | None = None
 
 
 class InvitationIn(StrictInputModel):
@@ -653,7 +796,7 @@ def register(request: Request, x: Register):
             tenant_id=tenant.id,
             email=email,
             display_name=x.display_name,
-            password_hash=pwd.hash(x.password),
+            password_hash=_argon2_hash(x.password),
             roles=["admin"],
         )
         db.add(user)
@@ -671,8 +814,8 @@ def login(request: Request, x: Login):
     check_limit(acct_key, LOGIN_MAX_PER_ACCOUNT_IP)
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.email == email))
-        valid = pwd.verify(x.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
-        if not user or not valid:
+        valid, needs_upgrade = _verify_password(x.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+        if not user or not user.is_active or not valid:
             hit_limit(ip_key)
             hit_limit(acct_key)
             raise HTTPException(401, "INVALID_CREDENTIALS")
@@ -681,21 +824,10 @@ def login(request: Request, x: Login):
                 rds.delete(acct_key)
             except (RedisError, OSError):
                 logger.warning("Redis account limiter cleanup failed")
+        if needs_upgrade:
+            user.password_hash = _argon2_hash(x.password)
         now = datetime.now(UTC)
-        jti = str(uuid.uuid4())
-        token = jwt.encode(
-            {
-                "sub": user.id,
-                "tenant_id": user.tenant_id,
-                "roles": user.roles,
-                "jti": jti,
-                "iss": "madar-auth",
-                "aud": "madar-api",
-                "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
-            },
-            JWT_SECRET,
-            algorithm="HS256",
-        )
+        token = _access_token(user, now)
         raw_refresh = secrets.token_urlsafe(48)
         db.add(
             RefreshToken(
@@ -752,19 +884,7 @@ def refresh(request: Request, x: RefreshIn):
                 expires_at=now + timedelta(days=REFRESH_TOKEN_DAYS),
             )
         )
-        access = jwt.encode(
-            {
-                "sub": user.id,
-                "tenant_id": user.tenant_id,
-                "roles": user.roles,
-                "jti": str(uuid.uuid4()),
-                "iss": "madar-auth",
-                "aud": "madar-api",
-                "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
-            },
-            JWT_SECRET,
-            algorithm="HS256",
-        )
+        access = _access_token(user, now)
         db.commit()
         return {"access_token": access, "refresh_token": raw, "token_type": "bearer", "roles": user.roles}
 
@@ -793,6 +913,86 @@ def logout(x: RefreshIn, request: Request):
             ).update({"revoked_at": datetime.now(UTC)}, synchronize_session=False)
             db.commit()
     return {"data": {"logged_out": True}}
+
+
+@app.post("/auth/change-password")
+def change_password(x: ChangePasswordIn, request: Request):
+    claims = auth(request)
+    password_key = limiter_key("change-password", rate_limit_ip(get_client_ip(request)))
+    check_limit(password_key, LOGIN_MAX_PER_ACCOUNT_IP)
+    hit_limit(password_key, LOGIN_WINDOW_SECONDS)
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
+        if user is None or not user.is_active:
+            raise HTTPException(401, "UNAUTHENTICATED") from None
+        valid, _ = _verify_password(x.current_password, user.password_hash)
+        if not valid:
+            raise HTTPException(401, "INVALID_CREDENTIALS") from None
+        if password_is_weak(x.new_password, user.email):
+            raise HTTPException(422, "PASSWORD_TOO_WEAK") from None
+        user.password_hash = _argon2_hash(x.new_password)
+        _bump_token_version(db, user, "password_changed")
+    return {"data": {"changed": True}}
+
+
+@app.post("/auth/logout-all")
+def logout_all(request: Request):
+    claims = auth(request)
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
+        if user is None:
+            raise HTTPException(401, "UNAUTHENTICATED") from None
+        _bump_token_version(db, user, "logout_all")
+    return {"data": {"logged_out": True}}
+
+
+def _user_response(user: User) -> dict:
+    return {
+        "id": user.id,
+        "tenant_id": user.tenant_id,
+        "email": user.email,
+        "display_name": user.display_name,
+        "roles": user.roles,
+        "is_active": user.is_active,
+    }
+
+
+@app.get("/users")
+def list_users(c=Depends(auth)):
+    with Session(engine) as db:
+        users = db.scalars(select(User).where(User.tenant_id == c["tenant_id"]).order_by(User.email)).all()
+        return {"data": [_user_response(user) for user in users]}
+
+
+@app.patch("/users/{user_id}")
+def patch_user(user_id: str, x: UserPatch, c=Depends(auth)):
+    if x.role is None and x.is_active is None:
+        raise HTTPException(422, "NO_CHANGES")
+    if user_id == c["sub"] and x.role is not None:
+        raise HTTPException(409, "CANNOT_CHANGE_OWN_ROLE")
+    if user_id == c["sub"] and x.is_active is False:
+        raise HTTPException(409, "CANNOT_DISABLE_SELF")
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.id == user_id, User.tenant_id == c["tenant_id"]))
+        if user is None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
+        old_roles: list[str] = list(user.roles)
+        new_roles: list[str] = [str(x.role)] if x.role is not None else old_roles
+        new_active = x.is_active if x.is_active is not None else user.is_active
+        removing_admin = "admin" in old_roles and ("admin" not in new_roles or not new_active)
+        if removing_admin:
+            tenant_users = db.scalars(select(User).where(User.tenant_id == c["tenant_id"])).all()
+            active_admins = sum(1 for candidate in tenant_users if candidate.is_active and "admin" in candidate.roles)
+            if active_admins <= 1:
+                raise HTTPException(409, "CANNOT_REMOVE_LAST_ADMIN")
+        changed = old_roles != new_roles or user.is_active != new_active
+        user.roles = new_roles
+        user.is_active = new_active
+        if changed:
+            _bump_token_version(db, user, "user_security_changed")
+        else:
+            db.commit()
+        return {"data": _user_response(user)}
 
 
 @app.post("/auth/invitations", status_code=201)
@@ -841,7 +1041,7 @@ def accept_invitation(x: AcceptInvitation):
             tenant_id=invite.tenant_id,
             email=invite.email,
             display_name=x.display_name,
-            password_hash=pwd.hash(x.password),
+            password_hash=_argon2_hash(x.password),
             roles=[invite.role],
         )
         db.add(user)

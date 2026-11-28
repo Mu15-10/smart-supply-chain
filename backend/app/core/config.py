@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     refresh_window_seconds: int = Field(default=60, gt=0)
     access_token_minutes: int = Field(default=15, gt=0)
     refresh_token_days: int = Field(default=7, gt=0)
+    argon2_memory_cost_kib: int = Field(default=19456, ge=19456)
+    argon2_time_cost: int = Field(default=2, ge=2)
+    argon2_parallelism: int = Field(default=1, ge=1)
+    password_hash_concurrency: int = Field(default=4, ge=1)
     allow_public_registration: bool | None = None
     return_invitation_token: bool | None = None
 

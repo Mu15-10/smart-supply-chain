@@ -41,6 +41,8 @@ def _valid_body(path: str) -> dict:
         "/auth/login": {"email": "matrix-body@example.com", "password": "Madar!Secure2026"},
         "/auth/refresh": {"refresh_token": "x" * 24},
         "/auth/logout": {"refresh_token": "x" * 24},
+        "/auth/change-password": {"current_password": "wrong-current-password", "new_password": "Madar!NewSecure2026"},
+        "/auth/logout-all": {},
         "/auth/invitations": {"email": "invite-matrix@example.com", "role": "viewer"},
         "/auth/accept-invitation": {
             "token": "x" * 24,
@@ -56,6 +58,7 @@ def _valid_body(path: str) -> dict:
             "warehouse_id": "w",
             "lines": [{"product_id": "p", "ordered_qty": "1", "unit_price": "1"}],
         },
+        "/users/{user_id}": {"role": "viewer"},
     }
     return bodies[path].copy()
 
@@ -64,7 +67,7 @@ def _body_routes_with_contracts() -> list[tuple[str, str]]:
     # Models route-derived HTTP coverage: the route registry, not a handwritten endpoint list, drives cases.
     cases: list[tuple[str, str]] = []
     for route in app.routes:
-        if not isinstance(route, APIRoute) or "POST" not in (route.methods or set()):
+        if not isinstance(route, APIRoute) or not (route.methods or set()) & {"POST", "PATCH"}:
             continue
         if not route.dependant.body_params or route.path not in {
             "/auth/register",
@@ -73,14 +76,17 @@ def _body_routes_with_contracts() -> list[tuple[str, str]]:
             "/auth/logout",
             "/auth/invitations",
             "/auth/accept-invitation",
+            "/auth/change-password",
+            "/auth/logout-all",
             "/suppliers",
             "/products",
             "/warehouses",
             "/inventory/adjust",
             "/purchase-orders",
+            "/users/{user_id}",
         }:
             continue
-        cases.append((route.path, "POST"))
+        cases.append((route.path, "PATCH" if "PATCH" in (route.methods or set()) else "POST"))
     return cases
 
 
@@ -106,7 +112,7 @@ def test_http_mass_assignment_is_rejected_for_every_generated_body_route(path: s
     assert response.status_code == 422, (path, field, response.text)
 
 
-def _role_tokens_via_invitation() -> dict[str, dict]:
+def _role_tokens_via_invitation() -> tuple[dict[str, dict], dict[str, tuple[str, str]]]:
     """Create one real JWT per role through the public invitation lifecycle."""
     suffix = uuid.uuid4().hex[:10]
     admin_payload = {
@@ -123,6 +129,7 @@ def _role_tokens_via_invitation() -> dict[str, dict]:
     )
     assert admin_login.status_code == 200, admin_login.text
     tokens = {"admin": admin_login.json()}
+    credentials = {"admin": (admin_payload["email"], admin_payload["password"])}
     for role in ("purchasing", "inventory", "viewer"):
         email = f"role-{role}-{suffix}@example.com"
         invitation = client.post(
@@ -140,7 +147,8 @@ def _role_tokens_via_invitation() -> dict[str, dict]:
         logged_in = client.post("/auth/login", json={"email": email, "password": "Madar!Secure2026"})
         assert logged_in.status_code == 200, logged_in.text
         tokens[role] = logged_in.json()
-    return tokens
+        credentials[role] = (email, "Madar!Secure2026")
+    return tokens, credentials
 
 
 def _role_matrix_body(path: str, role: str, suffix: str) -> dict:
@@ -154,6 +162,8 @@ def _role_matrix_body(path: str, role: str, suffix: str) -> dict:
             "/auth/logout",
             "/auth/invitations",
             "/auth/accept-invitation",
+            "/auth/change-password",
+            "/auth/logout-all",
             "/suppliers",
             "/products",
             "/warehouses",
@@ -178,20 +188,24 @@ def _role_matrix_body(path: str, role: str, suffix: str) -> dict:
 def test_real_http_role_matrix_covers_invitation_to_jwt_to_policy():
     # Models the external lifecycle: admin invites each role, the invitee accepts and logs in,
     # then every registered method/path is called with that real JWT and compared to golden policy.
-    tokens = _role_tokens_via_invitation()
+    tokens, credentials = _role_tokens_via_invitation()
     suffix = uuid.uuid4().hex[:8]
     ordered_routes = sorted(
         (route for route in app.routes if isinstance(route, APIRoute)),
-        key=lambda route: route.path == "/auth/logout",
+        key=lambda route: route.path in {"/auth/logout", "/auth/logout-all"},
     )
     for route in ordered_routes:
         for method in route.methods or ():
             key = (method, route.path)
             assert key in GOLDEN_ROUTE_ROLES, f"new route requires golden authorization decision: {key}"
             expected_roles = GOLDEN_ROUTE_ROLES[key]
-            path = route.path.replace("{po_id}", str(uuid.uuid4()))
-            for role, role_tokens in tokens.items():
-                headers = {"Authorization": f"Bearer {role_tokens['access_token']}"}
+            path = route.path.replace("{po_id}", str(uuid.uuid4())).replace("{user_id}", str(uuid.uuid4()))
+            for role in tokens:
+                fresh_login = client.post(
+                    "/auth/login", json={"email": credentials[role][0], "password": credentials[role][1]}
+                )
+                assert fresh_login.status_code == 200, fresh_login.text
+                headers = {"Authorization": f"Bearer {fresh_login.json()['access_token']}"}
                 body = _role_matrix_body(route.path, role, suffix) if method in {"POST", "PUT", "PATCH"} else None
                 response = client.request(method, path, headers=headers, json=body)
                 expected_forbidden = (

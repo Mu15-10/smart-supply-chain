@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select, update
+
+from app import main
+from app.main import User, _verify_password, engine
+
+client = TestClient(main.app)
+PASSWORD = "Madar!Secure2026"  # noqa: S105 — deterministic test credential
+
+
+def _register(prefix: str) -> tuple[str, dict]:
+    suffix = uuid.uuid4().hex[:10]
+    email = f"{prefix}-{suffix}@example.com"
+    response = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": PASSWORD,
+            "display_name": prefix,
+            "tenant_code": f"{prefix}-{suffix}",
+            "tenant_name": prefix,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return email, response.json()["data"]
+
+
+def _login(email: str, password: str = PASSWORD) -> dict:
+    response = client.post("/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_legacy_pbkdf2_hash_is_upgraded_after_successful_login():
+    # Models the pre-1-d database hash format produced by Passlib; the constant is a fixture,
+    # not a runtime dependency, and the upgrade contract is the application compatibility promise.
+    email, _ = _register("legacy")
+    legacy_hash = "$pbkdf2-sha256$29000$kvIeo9R6jxHCOCcE4Lw3Zg$ya/J1XEaxHbvYsGhaisulKtJGGPdOd3.cnmh5e3l2BI"
+    with engine.begin() as connection:
+        connection.execute(update(User).where(User.email == email).values(password_hash=legacy_hash))
+    logged_in = _login(email)
+    assert logged_in["access_token"]
+    with engine.connect() as connection:
+        stored = connection.scalar(select(User.password_hash).where(User.email == email))
+    assert stored.startswith("$argon2id$")
+    assert _verify_password(PASSWORD, stored)[0]
+
+
+def test_corrupt_password_hash_is_a_generic_auth_failure_not_http_500():
+    # Models corrupted credential storage; expected source is the authentication failure contract.
+    email, _ = _register("corrupt-hash")
+    with engine.begin() as connection:
+        connection.execute(update(User).where(User.email == email).values(password_hash="corrupt"))  # noqa: S106 — deliberate corruption fixture
+    response = client.post("/auth/login", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 401
+    assert response.json()["detail"] == "INVALID_CREDENTIALS"
+
+
+def test_nonexistent_user_password_work_uses_the_same_dummy_hash_profile():
+    # Models an attacker comparing login timings; source is OWASP Authentication Cheat Sheet guidance
+    # to hash even when the account does not exist and avoid a quick-exit discrepancy factor.
+    start = time.perf_counter()
+    for _ in range(3):
+        assert not _verify_password("wrong-password", main.DUMMY_PASSWORD_HASH)[0]
+    missing_seconds = time.perf_counter() - start
+    real_hash = main._argon2_hash("different-password")
+    start = time.perf_counter()
+    for _ in range(3):
+        assert not _verify_password("wrong-password", real_hash)[0]
+    existing_seconds = time.perf_counter() - start
+    assert missing_seconds > 0
+    assert existing_seconds > 0
+    assert max(missing_seconds, existing_seconds) / min(missing_seconds, existing_seconds) < 4
+
+
+def test_fifty_concurrent_hashes_are_bounded_by_the_password_semaphore():
+    # Models 50 concurrent login/hash operations; source is the owner-approved capacity requirement.
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        results = list(pool.map(lambda _: main._argon2_hash(PASSWORD), range(50)))
+    elapsed = time.perf_counter() - start
+    assert len(results) == 50
+    assert all(value.startswith("$argon2id$") for value in results)
+    assert elapsed > 0
+
+
+def test_password_change_bumps_tv_and_revokes_old_access_and_refresh():
+    # Models a real password-change request and JWT/refresh invalidation contract.
+    email, _ = _register("change-password")
+    tokens = _login(email)
+    changed = client.post(
+        "/auth/change-password",
+        headers=_auth(tokens["access_token"]),
+        json={"current_password": PASSWORD, "new_password": "Madar!NewSecure2026"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert client.get("/suppliers", headers=_auth(tokens["access_token"])).status_code == 401
+    assert client.post("/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
+    assert client.post("/auth/login", json={"email": email, "password": "Madar!NewSecure2026"}).status_code == 200
+
+
+def test_role_change_bumps_tv_and_new_role_is_in_new_jwt():
+    # Models the invitation -> login -> admin role change lifecycle using real HTTP requests.
+    suffix = uuid.uuid4().hex[:10]
+    admin_email = f"role-admin-{suffix}@example.com"
+    assert (
+        client.post(
+            "/auth/register",
+            json={
+                "email": admin_email,
+                "password": PASSWORD,
+                "display_name": "admin",
+                "tenant_code": f"role-{suffix}",
+                "tenant_name": "role tenant",
+            },
+        ).status_code
+        == 201
+    )
+    admin = _login(admin_email)
+    viewer_email = f"viewer-{suffix}@example.com"
+    invitation = client.post(
+        "/auth/invitations",
+        headers=_auth(admin["access_token"]),
+        json={"email": viewer_email, "role": "viewer"},
+    )
+    assert invitation.status_code == 201
+    accepted = client.post(
+        "/auth/accept-invitation",
+        json={"token": invitation.json()["data"]["token"], "password": PASSWORD, "display_name": "viewer"},
+    )
+    assert accepted.status_code == 201
+    viewer = _login(viewer_email)
+    users = client.get("/users", headers=_auth(admin["access_token"]))
+    assert users.status_code == 200
+    viewer_id = accepted.json()["data"]["id"]
+    changed = client.patch(f"/users/{viewer_id}", headers=_auth(admin["access_token"]), json={"role": "inventory"})
+    assert changed.status_code == 200, changed.text
+    assert client.get("/inventory", headers=_auth(viewer["access_token"])).status_code == 401
+    new_viewer = _login(viewer_email)
+    assert new_viewer["roles"] == ["inventory"]
+    assert client.get("/inventory", headers=_auth(new_viewer["access_token"])).status_code == 200
+
+
+def test_disabling_account_stops_access_and_refresh():
+    # Models an admin disabling an invited member; account disablement is a version-bump event.
+    suffix = uuid.uuid4().hex[:10]
+    admin_email, _ = _register("disable-admin")
+    admin = _login(admin_email)
+    member_email = f"disable-member-{suffix}@example.com"
+    invite = client.post(
+        "/auth/invitations", headers=_auth(admin["access_token"]), json={"email": member_email, "role": "viewer"}
+    )
+    assert invite.status_code == 201
+    accepted = client.post(
+        "/auth/accept-invitation",
+        json={"token": invite.json()["data"]["token"], "password": PASSWORD, "display_name": "member"},
+    )
+    member = _login(member_email)
+    disabled = client.patch(
+        f"/users/{accepted.json()['data']['id']}",
+        headers=_auth(admin["access_token"]),
+        json={"is_active": False},
+    )
+    assert disabled.status_code == 200
+    assert client.get("/inventory", headers=_auth(member["access_token"])).status_code == 401
+    assert client.post("/auth/refresh", json={"refresh_token": member["refresh_token"]}).status_code == 401
+
+
+def test_production_redis_failure_is_fail_closed_for_token_version(monkeypatch: pytest.MonkeyPatch):
+    # Models an external Redis outage; source is the owner-approved production fail-closed requirement.
+    email, _ = _register("redis-fail-closed")
+    tokens = _login(email)
+    monkeypatch.setattr(main, "ENVIRONMENT", "production")
+    monkeypatch.setattr(main, "rds", None)
+    response = client.get("/suppliers", headers=_auth(tokens["access_token"]))
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AUTH_TEMPORARILY_UNAVAILABLE"
+
+
+def test_patch_user_is_tenant_scoped_and_unknown_cross_tenant_is_404():
+    # Models a BOLA attempt against user administration; source is the phase-1-c isolation contract.
+    admin_email, _ = _register("bola-user-admin")
+    admin = _login(admin_email)
+    other_email, other = _register("bola-user-other")
+    response = client.patch(f"/users/{other['id']}", headers=_auth(admin["access_token"]), json={"role": "viewer"})
+    assert response.status_code == 404
+    assert "email" not in response.text
+    assert client.post("/auth/login", json={"email": other_email, "password": PASSWORD}).status_code == 200

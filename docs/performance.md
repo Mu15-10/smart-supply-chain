@@ -15,3 +15,26 @@ This is a build and local smoke baseline, not a production capacity claim. A Pos
 - PostgreSQL query plans and N+1 query count on production-shaped data.
 - 100,000-product stress test and 5,000,000 movement dataset.
 - LCP on emulated 4G and Lighthouse budgets.
+
+## 1-d-a password hashing
+
+Argon2id starts with the OWASP minimum profile documented in [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html): `memory_cost=19456 KiB`, `time_cost=2`, and `parallelism=1`. The application uses `argon2-cffi` and limits concurrent hash operations with a bounded semaphore.
+
+The capacity rule is:
+
+`password-hash-memory-budget >= argon2_memory_cost_kib × password_hash_concurrency`
+
+This is a lower-bound planning calculation. Native allocator overhead, Python process memory, database connections, and other workers must be added before production capacity is approved. The default semaphore is 4, so the Argon2 working-set lower bound is 76 MiB per process. This is a starting point, not a production sizing claim.
+
+The acceptance measurement is 50 concurrent login/hash operations on the target environment. Record p50, p95, p99, total duration, and process RSS before/after. A production value is not accepted from the sandbox benchmark alone; staging hardware must be measured before changing the defaults.
+
+### Measurement record
+
+- Environment: Manus sandbox, Linux process benchmark; not production capacity evidence.
+- Command: `python scripts/benchmark_password_hash.py --samples 50 --workers 50 --concurrency 4`
+- Profile: Argon2id, `memory_cost=19456 KiB`, `time_cost=2`, `parallelism=1`.
+- Sample: 50 concurrent operations.
+- p50: 289.48 ms; p95: 490.42 ms; p99: 513.47 ms.
+- Total elapsed: 522.09 ms.
+- RSS before/after: 16.74 MiB / 36.72 MiB; delta 19.98 MiB.
+- Capacity decision: do not change defaults from this sandbox run; repeat on production-shaped staging hardware before approval.
