@@ -973,6 +973,10 @@ def patch_user(user_id: str, x: UserPatch, c=Depends(auth)):
     if user_id == c["sub"] and x.is_active is False:
         raise HTTPException(409, "CANNOT_DISABLE_SELF")
     with Session(engine) as db:
+        # Serialize all role/activation changes within a tenant before counting admins.
+        tenant = db.scalar(select(Tenant).where(Tenant.id == c["tenant_id"]).with_for_update())
+        if tenant is None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
         user = db.scalar(select(User).where(User.id == user_id, User.tenant_id == c["tenant_id"]))
         if user is None:
             raise HTTPException(404, "RESOURCE_NOT_FOUND")

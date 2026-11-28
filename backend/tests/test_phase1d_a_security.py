@@ -3,10 +3,12 @@ from __future__ import annotations
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
 from app import main
 from app.main import User, _verify_password, engine
@@ -40,6 +42,25 @@ def _login(email: str, password: str = PASSWORD) -> dict:
 
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def _register_admin_pair(prefix: str) -> tuple[dict, dict, dict, dict]:
+    first_email, first_data = _register(f"{prefix}-a")
+    first = _login(first_email)
+    second_email = f"{prefix}-b-{uuid.uuid4().hex[:10]}@example.com"
+    invitation = client.post(
+        "/auth/invitations",
+        headers=_auth(first["access_token"]),
+        json={"email": second_email, "role": "admin"},
+    )
+    assert invitation.status_code == 201, invitation.text
+    accepted = client.post(
+        "/auth/accept-invitation",
+        json={"token": invitation.json()["data"]["token"], "password": PASSWORD, "display_name": "admin-b"},
+    )
+    assert accepted.status_code == 201, accepted.text
+    second = _login(second_email)
+    return first_data, first, accepted.json()["data"], second
 
 
 def test_legacy_pbkdf2_hash_is_upgraded_after_successful_login():
@@ -197,3 +218,85 @@ def test_patch_user_is_tenant_scoped_and_unknown_cross_tenant_is_404():
     assert response.status_code == 404
     assert "email" not in response.text
     assert client.post("/auth/login", json={"email": other_email, "password": PASSWORD}).status_code == 200
+
+
+@pytest.mark.postgres
+def test_last_admin_cannot_be_removed_by_concurrent_role_changes():
+    # Models two real PostgreSQL requests racing in the same tenant; source is the manager's
+    # last-admin invariant and PostgreSQL transaction-locking semantics.
+    first_data, first, second_data, second = _register_admin_pair(f"race-admin-{uuid.uuid4().hex[:10]}")
+    first_id = first_data["id"]
+    second_id = second_data["id"]
+    gate = Barrier(2)
+
+    def demote(token: str, target_id: str) -> int:
+        gate.wait(timeout=10)
+        return client.patch(f"/users/{target_id}", headers=_auth(token), json={"role": "viewer"}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda pair: demote(*pair),
+                ((first["access_token"], second_id), (second["access_token"], first_id)),
+            )
+        )
+    assert sorted(results) == [200, 409]
+    with Session(engine) as db:
+        admins = db.scalars(select(User).where(User.tenant_id == first_data["tenant_id"])).all()
+        assert sum(user.is_active and "admin" in user.roles for user in admins) >= 1
+
+
+@pytest.mark.postgres
+def test_last_admin_role_and_disable_changes_are_rejected():
+    # Models the two administrative mutations through real HTTP; source is the tenant
+    # last-admin invariant required by the manager review.
+    email, data = _register("single-admin")
+    admin = _login(email)
+    role_change = client.patch(f"/users/{data['id']}", headers=_auth(admin["access_token"]), json={"role": "viewer"})
+    disable = client.patch(f"/users/{data['id']}", headers=_auth(admin["access_token"]), json={"is_active": False})
+    assert role_change.status_code == 409
+    assert disable.status_code == 409
+
+
+@pytest.mark.postgres
+def test_last_admin_disable_race_preserves_an_admin():
+    # Models concurrent account disabling in PostgreSQL; source is PostgreSQL row-lock
+    # serialization and the manager's last-admin safety requirement.
+    first_data, first, second_data, second = _register_admin_pair(f"disable-race-{uuid.uuid4().hex[:10]}")
+    gate = Barrier(2)
+
+    def disable(token: str, target_id: str) -> int:
+        gate.wait(timeout=10)
+        return client.patch(f"/users/{target_id}", headers=_auth(token), json={"is_active": False}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda pair: disable(*pair),
+                ((first["access_token"], second_data["id"]), (second["access_token"], first_data["id"])),
+            )
+        )
+    assert sorted(results) == [200, 409]
+
+
+@pytest.mark.postgres
+def test_last_admin_locks_do_not_cross_tenants():
+    # Models two independent tenants changing admins concurrently; source is tenant-row
+    # locking, which must serialize within but not mix unrelated tenant state.
+    first_a, first_admin, first_b, second_admin = _register_admin_pair(f"tenant-a-{uuid.uuid4().hex[:10]}")
+    second_a, third_admin, second_b, fourth_admin = _register_admin_pair(f"tenant-b-{uuid.uuid4().hex[:10]}")
+    gate = Barrier(2)
+
+    def demote(token: str, target_id: str) -> int:
+        gate.wait(timeout=10)
+        return client.patch(f"/users/{target_id}", headers=_auth(token), json={"role": "viewer"}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda pair: demote(*pair),
+                ((first_admin["access_token"], first_b["id"]), (third_admin["access_token"], second_b["id"])),
+            )
+        )
+    assert sorted(results) == [200, 200]
+    assert first_a["tenant_id"] != second_a["tenant_id"]
