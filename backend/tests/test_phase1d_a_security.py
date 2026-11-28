@@ -116,6 +116,68 @@ def test_fifty_concurrent_hashes_are_bounded_by_the_password_semaphore():
     assert elapsed > 0
 
 
+def test_hash_capacity_timeout_is_explicitly_busy():
+    # Models the bounded hashing worker being saturated; source is the manager's AUTH_BUSY
+    # requirement to avoid waiting indefinitely in the shared request executor.
+    class BusySemaphore:
+        def acquire(self, timeout: float) -> bool:
+            return False
+
+        def release(self) -> None:
+            raise AssertionError("release must not run when acquire fails")
+
+    original = main.password_hash_semaphore
+    main.password_hash_semaphore = BusySemaphore()
+    try:
+        with pytest.raises(main.PasswordHashBusy):
+            main._argon2_hash(PASSWORD)
+    finally:
+        main.password_hash_semaphore = original
+
+
+def test_login_hash_saturation_returns_auth_busy(monkeypatch: pytest.MonkeyPatch):
+    # Models the password worker pool refusing another login; source is the requested
+    # bounded-capacity HTTP contract, including Retry-After for clients.
+    email, _ = _register("busy-login")
+
+    def busy_verify(_value: str, _encoded: str) -> tuple[bool, bool]:
+        raise main.PasswordHashBusy
+
+    monkeypatch.setattr(main, "_verify_password", busy_verify)
+    response = client.post("/auth/login", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AUTH_BUSY"
+    assert response.headers["retry-after"] == "1"
+
+
+def test_global_login_token_bucket_limits_before_hashing(monkeypatch: pytest.MonkeyPatch):
+    # Models a global Redis token bucket across distinct client attempts; source is the
+    # manager's requirement for a configurable pre-hash global login limit.
+    if main.rds is None:
+        pytest.skip("Redis is required to model the global token bucket")
+    main.rds.flushdb()
+    monkeypatch.setattr(main.settings, "login_global_max_per_window", 1)
+    monkeypatch.setattr(main.settings, "login_global_window_seconds", 60)
+    first = client.post("/auth/login", json={"email": "bucket-a@example.com", "password": "wrong"})
+    second = client.post("/auth/login", json={"email": "bucket-b@example.com", "password": "wrong"})
+    assert first.status_code == 401
+    assert second.status_code == 429
+    assert second.headers["retry-after"]
+
+
+def test_change_password_rejects_reusing_the_current_password():
+    # Models a real password-change request; source is the manager's explicit credential policy.
+    email, _ = _register("same-password")
+    tokens = _login(email)
+    response = client.post(
+        "/auth/change-password",
+        headers=_auth(tokens["access_token"]),
+        json={"current_password": PASSWORD, "new_password": PASSWORD},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "NEW_PASSWORD_MUST_DIFFER"
+
+
 def test_password_change_bumps_tv_and_revokes_old_access_and_refresh():
     # Models a real password-change request and JWT/refresh invalidation contract.
     email, _ = _register("change-password")

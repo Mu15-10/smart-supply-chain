@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     login_max_per_ip: int = Field(default=20, gt=0)
     login_max_per_account_ip: int = Field(default=5, gt=0)
     login_window_seconds: int = Field(default=900, gt=0)
+    login_global_max_per_window: int = Field(default=120, gt=0)
+    login_global_window_seconds: int = Field(default=60, gt=0)
     registration_max_per_ip: int = Field(default=5, gt=0)
     refresh_max_per_ip: int = Field(default=30, gt=0)
     refresh_window_seconds: int = Field(default=60, gt=0)
@@ -37,6 +39,7 @@ class Settings(BaseSettings):
     argon2_time_cost: int = Field(default=2, ge=2)
     argon2_parallelism: int = Field(default=1, ge=1)
     password_hash_concurrency: int = Field(default=4, ge=1)
+    password_hash_acquire_timeout_seconds: float = Field(default=1.0, gt=0)
     allow_public_registration: bool | None = None
     return_invitation_token: bool | None = None
 

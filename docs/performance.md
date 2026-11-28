@@ -38,3 +38,14 @@ The acceptance measurement is 50 concurrent login/hash operations on the target 
 - Total elapsed: 522.09 ms.
 - RSS before/after: 16.74 MiB / 36.72 MiB; delta 19.98 MiB.
 - Capacity decision: do not change defaults from this sandbox run; repeat on production-shaped staging hardware before approval.
+
+### Endpoint-level login-flood smoke
+
+The reusable command is `python scripts/benchmark_password_hash.py --mode endpoint --samples 80`. It sends 80 concurrent failed login requests and polls `/health/live` and authenticated `/inventory` 40 times in the same in-process TestClient run. After the bounded hash executor, one-second acquisition timeout, async health handlers, and global Redis token bucket were added, the run recorded:
+
+- Endpoint p50: 223.94 ms.
+- Endpoint p95: 703.27 ms.
+- Endpoint requests measured: 40.
+- Unexpected statuses: none.
+
+The manager-provided pre-fix observation was approximately 1,237 ms p50 for `/health/live` and approximately 2,000 ms for authenticated inventory under 80 concurrent failed logins. Those values are review evidence, not a reproduced production benchmark. The new run is also an in-process smoke measurement, not a production capacity claim; repeat it against staging hardware and a deployed service before setting an SLO.

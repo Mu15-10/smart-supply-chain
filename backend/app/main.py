@@ -11,6 +11,7 @@ import secrets
 import threading
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -196,11 +197,30 @@ password_hasher = PasswordHasher(
     type=Type.ID,
 )
 password_hash_semaphore = threading.BoundedSemaphore(settings.password_hash_concurrency)
+password_hash_executor = ThreadPoolExecutor(
+    max_workers=settings.password_hash_concurrency, thread_name_prefix="password-hash"
+)
+
+
+class PasswordHashBusy(RuntimeError):
+    """The bounded password-hash capacity is temporarily saturated."""
+
+
+def _run_password_operation(operation):
+    if not password_hash_semaphore.acquire(timeout=settings.password_hash_acquire_timeout_seconds):
+        raise PasswordHashBusy from None
+    try:
+        return password_hash_executor.submit(operation).result()
+    finally:
+        password_hash_semaphore.release()
 
 
 def _argon2_hash(value: str) -> str:
-    with password_hash_semaphore:
-        return password_hasher.hash(value)
+    return _run_password_operation(lambda: password_hasher.hash(value))
+
+
+def _auth_busy() -> None:
+    raise HTTPException(503, "AUTH_BUSY", headers={"Retry-After": "1"}) from None
 
 
 def _legacy_b64decode(value: str) -> bytes:
@@ -227,8 +247,7 @@ def _verify_password(value: str, encoded: str) -> tuple[bool, bool]:
     """Return (valid, needs_upgrade), including the pre-1-d PBKDF2 format."""
     if encoded.startswith("$argon2id$"):
         try:
-            with password_hash_semaphore:
-                valid = password_hasher.verify(encoded, value)
+            valid = _run_password_operation(lambda: password_hasher.verify(encoded, value))
             return valid, valid and password_hasher.check_needs_rehash(encoded)
         except (VerifyMismatchError, VerificationError, InvalidHashError):
             return False, False
@@ -504,6 +523,53 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
+LOGIN_TOKEN_BUCKET_SCRIPT = "\n".join(
+    [
+        "local capacity = tonumber(ARGV[1])",
+        "local window = tonumber(ARGV[2])",
+        "local now = tonumber(ARGV[3])",
+        "local state = redis.call('HMGET', KEYS[1], 'tokens', 'timestamp')",
+        "local tokens = tonumber(state[1])",
+        "local timestamp = tonumber(state[2])",
+        "if not tokens or not timestamp then",
+        "  tokens = capacity",
+        "  timestamp = now",
+        "end",
+        "local refill = (now - timestamp) * capacity / window",
+        "tokens = math.min(capacity, tokens + math.max(0, refill))",
+        "if tokens < 1 then",
+        "  local retry = math.ceil((1 - tokens) * window / capacity)",
+        "  redis.call('EXPIRE', KEYS[1], window)",
+        "  return {0, math.max(1, retry)}",
+        "end",
+        "tokens = tokens - 1",
+        "redis.call('HSET', KEYS[1], 'tokens', tokens, 'timestamp', now)",
+        "redis.call('EXPIRE', KEYS[1], window)",
+        "return {1, 0}",
+    ]
+)
+
+
+def consume_login_global_bucket(key: str) -> None:
+    if not rds:
+        return
+    try:
+        result = rds.eval(
+            LOGIN_TOKEN_BUCKET_SCRIPT,
+            1,
+            key,
+            settings.login_global_max_per_window,
+            settings.login_global_window_seconds,
+            int(datetime.now(UTC).timestamp()),
+        )
+        if result and int(result[0]) == 0:
+            raise HTTPException(429, "TOO_MANY_ATTEMPTS", headers={"Retry-After": str(int(result[1]))})
+    except HTTPException:
+        raise
+    except (RedisError, OSError, ValueError, TypeError):
+        logger.warning("Redis global login bucket unavailable; continuing without global bucket")
+
+
 def _current_token_version(user_id: str) -> tuple[int, bool]:
     """Return (version, active) from PostgreSQL, the auth invalidation source of truth."""
     with Session(engine) as db:
@@ -716,12 +782,12 @@ class POIn(StrictInputModel):
 
 
 @app.get("/health/live")
-def health_live():
+async def health_live():
     return {"status": "ok"}
 
 
 @app.get("/health/ready")
-def health_ready():
+async def health_ready():
     checks = {"database": False, "redis": False}
     try:
         with engine.connect() as connection:
@@ -762,12 +828,16 @@ def register(request: Request, x: Register):
         tenant = Tenant(id=str(uuid.uuid4()), code=x.tenant_code, name=x.tenant_name)
         db.add(tenant)
         db.flush()
+        try:
+            password_hash = _argon2_hash(x.password)
+        except PasswordHashBusy:
+            _auth_busy()
         user = User(
             id=str(uuid.uuid4()),
             tenant_id=tenant.id,
             email=email,
             display_name=x.display_name,
-            password_hash=_argon2_hash(x.password),
+            password_hash=password_hash,
             roles=["admin"],
         )
         db.add(user)
@@ -779,13 +849,17 @@ def register(request: Request, x: Register):
 def login(request: Request, x: Login):
     email = str(x.email).strip().lower()
     ip = rate_limit_ip(get_client_ip(request))
+    consume_login_global_bucket(limiter_key("login-global", "all"))
     acct_key = limiter_key("login-fail:acct", f"{email}:{ip}")
     ip_key = limiter_key("login-fail:ip", ip)
     check_limit(ip_key, LOGIN_MAX_PER_IP)
     check_limit(acct_key, LOGIN_MAX_PER_ACCOUNT_IP)
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.email == email))
-        valid, needs_upgrade = _verify_password(x.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+        try:
+            valid, needs_upgrade = _verify_password(x.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+        except PasswordHashBusy:
+            _auth_busy()
         if not user or not user.is_active or not valid:
             hit_limit(ip_key)
             hit_limit(acct_key)
@@ -796,7 +870,10 @@ def login(request: Request, x: Login):
             except (RedisError, OSError):
                 logger.warning("Redis account limiter cleanup failed")
         if needs_upgrade:
-            user.password_hash = _argon2_hash(x.password)
+            try:
+                user.password_hash = _argon2_hash(x.password)
+            except PasswordHashBusy:
+                _auth_busy()
         now = datetime.now(UTC)
         token = _access_token(user, now)
         raw_refresh = secrets.token_urlsafe(48)
@@ -890,8 +967,11 @@ def logout(x: RefreshIn, request: Request):
 def change_password(x: ChangePasswordIn, request: Request):
     claims = auth(request)
     password_key = limiter_key("change-password", rate_limit_ip(get_client_ip(request)))
+    user_password_key = limiter_key("change-password-user", str(claims["sub"]))
     check_limit(password_key, LOGIN_MAX_PER_ACCOUNT_IP)
+    check_limit(user_password_key, LOGIN_MAX_PER_ACCOUNT_IP)
     hit_limit(password_key, LOGIN_WINDOW_SECONDS)
+    hit_limit(user_password_key, LOGIN_WINDOW_SECONDS)
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
         if user is None or not user.is_active:
@@ -899,9 +979,14 @@ def change_password(x: ChangePasswordIn, request: Request):
         valid, _ = _verify_password(x.current_password, user.password_hash)
         if not valid:
             raise HTTPException(401, "INVALID_CREDENTIALS") from None
+        if hmac.compare_digest(x.current_password, x.new_password):
+            raise HTTPException(422, "NEW_PASSWORD_MUST_DIFFER") from None
         if password_is_weak(x.new_password, user.email):
             raise HTTPException(422, "PASSWORD_TOO_WEAK") from None
-        user.password_hash = _argon2_hash(x.new_password)
+        try:
+            user.password_hash = _argon2_hash(x.new_password)
+        except PasswordHashBusy:
+            _auth_busy()
         _bump_token_version(db, user, "password_changed")
     return {"data": {"changed": True}}
 
@@ -1011,12 +1096,16 @@ def accept_invitation(x: AcceptInvitation):
             raise HTTPException(409, "REGISTRATION_FAILED")
         if password_is_weak(x.password, invite.email):
             raise HTTPException(422, "PASSWORD_TOO_WEAK")
+        try:
+            password_hash = _argon2_hash(x.password)
+        except PasswordHashBusy:
+            _auth_busy()
         user = User(
             id=str(uuid.uuid4()),
             tenant_id=invite.tenant_id,
             email=invite.email,
             display_name=x.display_name,
-            password_hash=_argon2_hash(x.password),
+            password_hash=password_hash,
             roles=[invite.role],
         )
         db.add(user)

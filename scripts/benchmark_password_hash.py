@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import statistics
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from argon2 import PasswordHasher, Type
 
@@ -32,8 +34,79 @@ def rss_bytes() -> int:
     return 0
 
 
+def endpoint_benchmark(samples: int) -> None:
+    """Run an in-process HTTP smoke load; use a deployed URL for capacity evidence."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+    from app import main
+    from fastapi.testclient import TestClient
+
+    client = TestClient(main.app)
+    if main.rds:
+        main.rds.flushdb()
+    suffix = f"{time.time_ns()}"
+    email = f"endpoint-benchmark-{suffix}@example.com"
+    password = "Madar!Benchmark2026"
+    registered = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": password,
+            "display_name": "endpoint benchmark",
+            "tenant_code": f"endpoint-{suffix}",
+            "tenant_name": "endpoint benchmark",
+        },
+    )
+    if registered.status_code != 201:
+        raise RuntimeError(f"benchmark registration failed: {registered.text}")
+    if main.rds:
+        main.rds.delete(main.limiter_key("login-global", "all"))
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    if login.status_code != 200:
+        raise RuntimeError(f"benchmark login failed: {login.text}")
+    token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    latencies: list[float] = []
+    errors: list[int] = []
+    started = threading.Event()
+
+    def bad_login(index: int) -> None:
+        started.wait()
+        response = client.post(
+            "/auth/login",
+            json={"email": email, "password": "wrong-password"},
+            headers={"X-Forwarded-For": f"198.51.100.{(index % 200) + 1}"},
+        )
+        if response.status_code not in {401, 429, 503}:
+            errors.append(response.status_code)
+
+    def poll(path: str) -> None:
+        started.wait()
+        begin = time.perf_counter()
+        response = client.get(path, headers=headers)
+        latencies.append((time.perf_counter() - begin) * 1000)
+        if response.status_code != 200:
+            errors.append(response.status_code)
+
+    with ThreadPoolExecutor(max_workers=max(samples, 4)) as pool:
+        futures = [pool.submit(bad_login, index) for index in range(samples)]
+        futures += [pool.submit(poll, "/health/live") for _ in range(20)]
+        futures += [pool.submit(poll, "/inventory") for _ in range(20)]
+        started.set()
+        for future in futures:
+            future.result()
+    print(f"mode=endpoint samples={samples} login_workers={samples}")
+    print(
+        f"endpoint_p50_ms={statistics.median(latencies):.2f} endpoint_p95_ms={percentile(latencies, 0.95):.2f}"
+    )
+    print(f"endpoint_requests={len(latencies)} unexpected_statuses={errors}")
+    print(
+        "note=in-process TestClient smoke benchmark; not production capacity evidence"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("hash", "endpoint"), default="hash")
     parser.add_argument("--samples", type=int, default=50)
     parser.add_argument("--workers", type=int, default=50)
     parser.add_argument("--concurrency", type=int, default=4)
@@ -43,6 +116,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.samples < 1 or args.workers < 1 or args.concurrency < 1:
         parser.error("samples, workers, and concurrency must be positive")
+    if args.mode == "endpoint":
+        endpoint_benchmark(args.samples)
+        return
 
     hasher = PasswordHasher(
         time_cost=args.time_cost,
