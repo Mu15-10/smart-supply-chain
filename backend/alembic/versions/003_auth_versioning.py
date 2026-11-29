@@ -13,8 +13,11 @@ depends_on = None
 def upgrade():
     op.add_column("users", sa.Column("token_version", sa.Integer(), nullable=False, server_default="0"))
     op.add_column("users", sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()))
-    op.alter_column("users", "token_version", server_default=None)
-    op.alter_column("users", "is_active", server_default=None)
+    # Batch mode keeps the migration portable to SQLite, whose ALTER TABLE cannot
+    # drop a column default directly. PostgreSQL still emits the native ALTER.
+    with op.batch_alter_table("users") as batch_op:
+        batch_op.alter_column("token_version", server_default=None)
+        batch_op.alter_column("is_active", server_default=None)
 
 
 def downgrade():

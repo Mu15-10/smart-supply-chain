@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     password_hash_acquire_timeout_seconds: float = Field(default=1.0, gt=0)
     allow_public_registration: bool | None = None
     return_invitation_token: bool | None = None
+    audit_ip_hmac_key: str = "audit-ip-test-key-change-me"
+    audit_subject_hmac_key: str = "audit-subject-test-key-change-me"
+    audit_ip_key_id: str = "audit-ip-v1"
 
     @field_validator("environment")
     @classmethod
