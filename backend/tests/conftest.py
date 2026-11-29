@@ -63,7 +63,9 @@ def isolate_database_and_redis(migrated_database):
     """Keep tests independent while preserving Alembic's version table."""
     from app.main import Base, engine, rds
 
-    table_names = [table.name for table in Base.metadata.sorted_tables]
+    # audit_log is intentionally immutable; test isolation must never bypass its
+    # append-only trigger. The disposable CI database can retain those rows.
+    table_names = [table.name for table in Base.metadata.sorted_tables if table.name != "audit_log"]
     with engine.begin() as connection:
         if engine.dialect.name == "postgresql":
             names = ", ".join(f'"{name}"' for name in table_names)

@@ -53,6 +53,7 @@ ROUTE_POLICY_TABLE: Final[dict[tuple[str, str], RoutePolicy]] = {
     ("POST", "/auth/change-password"): _policy(("authenticated",), True, "write"),
     ("POST", "/auth/logout-all"): _policy(("authenticated",), True, "write"),
     ("POST", "/auth/invitations"): _policy(("admin",), True, "write"),
+    ("POST", "/auth/invitations/{invitation_id}/cancel"): _policy(("admin",), True, "write"),
     ("POST", "/auth/accept-invitation"): _policy((), False, "public"),
     ("GET", "/users"): _policy(("admin",), True, "read"),
     ("PATCH", "/users/{user_id}"): _policy(("admin",), True, "write"),

@@ -27,7 +27,19 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 from redis.exceptions import RedisError
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, Numeric, String, UniqueConstraint, create_engine, select
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    create_engine,
+    select,
+    text,
+)
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -161,6 +173,30 @@ class Outbox(Base):
     aggregate_id: Mapped[str] = mapped_column(String(36))
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_tenant_occurred", "tenant_id", "occurred_at"),
+        Index("ix_audit_log_action_occurred", "action", "occurred_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True, server_default=text("CURRENT_TIMESTAMP")
+    )
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_type: Mapped[str] = mapped_column(String(30))
+    tenant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    action: Mapped[str] = mapped_column(String(120))
+    target_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    target_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    ip_prefix: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip_key_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    subject_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class IdempotencyKey(Base):
@@ -579,13 +615,23 @@ def _current_token_version(user_id: str) -> tuple[int, bool]:
         return user.token_version, user.is_active
 
 
-def _bump_token_version(db: Session, user: User, reason: str) -> int:
+def _bump_token_version(db: Session, user: User, reason: str, request: Request | None = None) -> int:
     now = datetime.now(UTC)
     user.token_version += 1
     db.query(RefreshToken).filter(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None)).update(
         {"revoked_at": now}, synchronize_session=False
     )
     emit(db, user.tenant_id, f"security.{reason}", user.id, {"tokenVersion": user.token_version})
+    write_audit(
+        db,
+        reason,
+        request=request,
+        actor_user_id=user.id,
+        tenant_id=user.tenant_id,
+        target_type="user",
+        target_id=user.id,
+        details={"tokenVersion": user.token_version},
+    )
     db.commit()
     return user.token_version
 
@@ -671,6 +717,119 @@ def claim_idem(db, key, tenant, route, body):
             return existing, existing.response
         raise HTTPException(409, "IDEMPOTENCY_REQUEST_IN_PROGRESS") from None
     return row, None
+
+
+AUDIT_DETAIL_KEYS_BY_ACTION = {
+    "login_failed": {"result"},
+    "login_succeeded": {"result"},
+    "refresh_token_reuse": {"familyId"},
+    "password_changed": {"tokenVersion"},
+    "logout_all": {"tokenVersion"},
+    "role_changed": {"tokenVersion", "role"},
+    "account_disabled": {"tokenVersion", "is_active"},
+    "invitation_created": {"role"},
+    "invitation_cancelled": {"reason"},
+}
+
+
+def _audit_details(action: str, details: dict | None) -> dict:
+    clean = details or {}
+    allowed = AUDIT_DETAIL_KEYS_BY_ACTION.get(action, set())
+    if any(key not in allowed for key in clean):
+        raise ValueError("AUDIT_DETAILS_KEY_NOT_ALLOWED")
+    # Keys are already constrained by the event-specific allow-list. Inspect only
+    # values here so the approved metadata key ``tokenVersion`` is not rejected
+    # merely because its name contains the word "token".
+    serialized = json.dumps(list(clean.values()), sort_keys=True, default=str).lower()
+    if any(secret in serialized for secret in ("password", "token", "secret", "email")):
+        raise ValueError("AUDIT_DETAILS_SECRET_NOT_ALLOWED")
+    return clean
+
+
+def _audit_ip_fields(request: Request | None) -> tuple[str | None, str | None, str | None]:
+    raw = get_client_ip(request) if request is not None else None
+    if not raw or raw == "unknown":
+        return None, None, None
+    try:
+        address = _normalized_ip(raw)
+    except ValueError:
+        return None, None, None
+    prefix = str(ipaddress.ip_network(f"{address}/24" if address.version == 4 else f"{address}/48", strict=False))
+    digest = hmac.new(settings.audit_ip_hmac_key.encode(), raw.encode(), hashlib.sha256).hexdigest()
+    return prefix, digest, settings.audit_ip_key_id
+
+
+def write_audit(
+    db: Session,
+    action: str,
+    *,
+    request: Request | None = None,
+    actor_user_id: str | None = None,
+    tenant_id: str | None = None,
+    target_type: str | None = None,
+    target_id: str | None = None,
+    subject_email: str | None = None,
+    details: dict | None = None,
+) -> None:
+    ip_prefix, ip_hash, ip_key_id = _audit_ip_fields(request)
+    subject_hash = (
+        hmac.new(
+            settings.audit_subject_hmac_key.encode(),
+            subject_email.strip().lower().encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        if subject_email
+        else None
+    )
+    db.add(
+        AuditLog(
+            id=str(uuid.uuid4()),
+            actor_user_id=actor_user_id,
+            actor_type="tenant_user" if actor_user_id else "system",
+            tenant_id=tenant_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            ip_prefix=ip_prefix,
+            ip_hash=ip_hash,
+            ip_key_id=ip_key_id,
+            subject_hash=subject_hash,
+            request_id=getattr(request.state, "request_id", None) if request is not None else None,
+            details=_audit_details(action, details),
+        )
+    )
+
+
+def write_pre_auth_audit(
+    action: str, *, request: Request, subject_email: str | None = None, target_id: str | None = None
+) -> None:
+    if rds is not None:
+        subject_key = subject_email.strip().lower() if subject_email else "unknown"
+        audit_key = limiter_key(
+            "audit-preauth",
+            f"{action}:{subject_key}:{rate_limit_ip(get_client_ip(request))}",
+        )
+        try:
+            # One event per action/account/IP per minute prevents audit-table flooding;
+            # the login limiter still records and enforces every failed attempt.
+            if not rds.set(audit_key, "1", ex=60, nx=True):
+                return
+        except (RedisError, OSError, ValueError, TypeError):
+            logger.warning("Pre-auth audit rate limiter unavailable; writing event")
+    try:
+        with Session(engine) as audit_db:
+            write_audit(
+                audit_db,
+                action,
+                request=request,
+                target_type="user" if target_id else None,
+                target_id=target_id,
+                subject_email=subject_email,
+                details={"result": "failed"},
+            )
+            audit_db.commit()
+    except SQLAlchemyError:
+        logger.warning("Pre-auth audit write failed")
 
 
 def finish_idem(row, response):
@@ -863,6 +1022,12 @@ def login(request: Request, x: Login):
         if not user or not user.is_active or not valid:
             hit_limit(ip_key)
             hit_limit(acct_key)
+            write_pre_auth_audit(
+                "login_failed",
+                request=request,
+                subject_email=email if user is None else None,
+                target_id=user.id if user else None,
+            )
             raise HTTPException(401, "INVALID_CREDENTIALS")
         if rds:
             try:
@@ -886,6 +1051,16 @@ def login(request: Request, x: Login):
                 family_id=str(uuid.uuid4()),
                 expires_at=now + timedelta(days=REFRESH_TOKEN_DAYS),
             )
+        )
+        write_audit(
+            db,
+            "login_succeeded",
+            request=request,
+            actor_user_id=user.id,
+            tenant_id=user.tenant_id,
+            target_type="user",
+            target_id=user.id,
+            details={"result": "success"},
         )
         db.commit()
         return {"access_token": token, "refresh_token": raw_refresh, "token_type": "bearer", "roles": user.roles}
@@ -913,6 +1088,15 @@ def refresh(request: Request, x: RefreshIn):
                 "security.refresh_token_reuse_detected",
                 row.user_id,
                 {"familyId": row.family_id},
+            )
+            write_audit(
+                db,
+                "refresh_token_reuse",
+                request=request,
+                tenant_id=row.tenant_id,
+                target_type="user",
+                target_id=row.user_id,
+                details={"familyId": row.family_id},
             )
             db.commit()
             raise HTTPException(401, "REFRESH_TOKEN_REUSE_DETECTED")
@@ -988,7 +1172,7 @@ def change_password(x: ChangePasswordIn, request: Request):
             user.password_hash = _argon2_hash(x.new_password)
         except PasswordHashBusy:
             _auth_busy()
-        _bump_token_version(db, user, "password_changed")
+        _bump_token_version(db, user, "password_changed", request)
     return {"data": {"changed": True}}
 
 
@@ -1000,7 +1184,7 @@ def logout_all(request: Request):
         user = db.scalar(select(User).where(User.id == claims["sub"], User.tenant_id == claims["tenant_id"]))
         if user is None:
             raise HTTPException(401, "UNAUTHENTICATED") from None
-        _bump_token_version(db, user, "logout_all")
+        _bump_token_version(db, user, "logout_all", request)
     return {"data": {"logged_out": True}}
 
 
@@ -1023,7 +1207,7 @@ def list_users(c=Depends(auth)):
 
 
 @app.patch("/users/{user_id}")
-def patch_user(user_id: str, x: UserPatch, c=Depends(auth)):
+def patch_user(user_id: str, x: UserPatch, request: Request, c=Depends(auth)):
     if x.role is None and x.is_active is None:
         raise HTTPException(422, "NO_CHANGES")
     if user_id == c["sub"] and x.role is not None:
@@ -1051,14 +1235,15 @@ def patch_user(user_id: str, x: UserPatch, c=Depends(auth)):
         user.roles = new_roles
         user.is_active = new_active
         if changed:
-            _bump_token_version(db, user, "user_security_changed")
+            reason = "account_disabled" if user.is_active is False else "role_changed"
+            _bump_token_version(db, user, reason, request)
         else:
             db.commit()
         return {"data": _user_response(user)}
 
 
 @app.post("/auth/invitations", status_code=201)
-def create_invitation(x: InvitationIn, c=Depends(auth)):
+def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
     raw = secrets.token_urlsafe(32)
     with Session(engine) as db:
         invitation = Invitation(
@@ -1070,6 +1255,16 @@ def create_invitation(x: InvitationIn, c=Depends(auth)):
             expires_at=datetime.now(UTC) + timedelta(hours=72),
         )
         db.add(invitation)
+        write_audit(
+            db,
+            "invitation_created",
+            request=request,
+            actor_user_id=c["sub"],
+            tenant_id=c["tenant_id"],
+            target_type="invitation",
+            target_id=invitation.id,
+            details={"role": invitation.role},
+        )
         db.commit()
         result = {
             "id": invitation.id,
@@ -1085,6 +1280,33 @@ def create_invitation(x: InvitationIn, c=Depends(auth)):
             headers={"Cache-Control": "no-store"},
             status_code=201,
         )
+
+
+@app.post("/auth/invitations/{invitation_id}/cancel")
+def cancel_invitation(invitation_id: str, request: Request, c=Depends(auth)):
+    with Session(engine) as db:
+        invitation = db.scalar(
+            select(Invitation)
+            .where(Invitation.id == invitation_id, Invitation.tenant_id == c["tenant_id"])
+            .with_for_update()
+        )
+        if invitation is None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
+        if invitation.used_at is not None:
+            raise HTTPException(409, "INVITATION_ALREADY_USED")
+        invitation.used_at = datetime.now(UTC)
+        write_audit(
+            db,
+            "invitation_cancelled",
+            request=request,
+            actor_user_id=c["sub"],
+            tenant_id=c["tenant_id"],
+            target_type="invitation",
+            target_id=invitation.id,
+            details={"reason": "cancelled"},
+        )
+        db.commit()
+    return {"data": {"cancelled": True}}
 
 
 @app.post("/auth/accept-invitation", status_code=201)

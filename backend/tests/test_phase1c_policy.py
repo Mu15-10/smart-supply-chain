@@ -38,6 +38,7 @@ GOLDEN_ROUTE_ROLES: dict[tuple[str, str], frozenset[str] | None] = {
     ("POST", "/auth/change-password"): frozenset({"authenticated"}),
     ("POST", "/auth/logout-all"): frozenset({"authenticated"}),
     ("POST", "/auth/invitations"): frozenset({"admin"}),
+    ("POST", "/auth/invitations/{invitation_id}/cancel"): frozenset({"admin"}),
     ("GET", "/users"): frozenset({"admin"}),
     ("PATCH", "/users/{user_id}"): frozenset({"admin"}),
     ("GET", "/suppliers"): frozenset({"admin", "purchasing", "inventory", "viewer"}),
