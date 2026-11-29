@@ -159,5 +159,12 @@
     "function": "transition_po",
     "ordinal": 3,
     "expression": "Inventory.tenant_id == c[\"tenant_id\"]"
+  },
+  {
+    "id": "backend/app/main.py::cancel_invitation::1",
+    "path": "backend/app/main.py",
+    "function": "cancel_invitation",
+    "ordinal": 1,
+    "expression": "Invitation.tenant_id == c[\"tenant_id\"]"
   }
 ]
