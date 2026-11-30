@@ -42,6 +42,9 @@ SURVIVOR_CLASSES: dict[str, str] = {
     "backend/app/main.py::claim_idem::2": (
         "equivalent: uq_idem_tenant_route_key makes a conflicting row tenant-identical"
     ),
+    "backend/app/main.py::patch_user::2": (
+        "equivalent: User.id is globally unique, so tenant filtering cannot select another tenant's user"
+    ),
 }
 
 

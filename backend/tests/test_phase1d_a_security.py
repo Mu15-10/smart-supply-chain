@@ -88,6 +88,37 @@ def test_corrupt_password_hash_is_a_generic_auth_failure_not_http_500():
     assert response.json()["detail"] == "INVALID_CREDENTIALS"
 
 
+def test_cancel_invitation_is_tenant_scoped_and_cross_tenant_is_404():
+    # Models the HTTP BOLA contract: an authenticated tenant must not discover or mutate
+    # another tenant's invitation; source is the manager-approved 1-c isolation matrix.
+    owner_email, _ = _register("cancel-owner")
+    owner = _login(owner_email)
+    invited_email = f"cancel-invitee-{uuid.uuid4().hex[:10]}@example.com"
+    created = client.post(
+        "/auth/invitations",
+        headers=_auth(owner["access_token"]),
+        json={"email": invited_email, "role": "viewer"},
+    )
+    assert created.status_code == 201, created.text
+    invitation_id = created.json()["data"]["id"]
+
+    other_email, _ = _register("cancel-other")
+    other = _login(other_email)
+    cross_tenant = client.post(
+        f"/auth/invitations/{invitation_id}/cancel",
+        headers=_auth(other["access_token"]),
+    )
+    assert cross_tenant.status_code == 404
+    assert cross_tenant.json()["detail"] == "RESOURCE_NOT_FOUND"
+
+    cancelled = client.post(
+        f"/auth/invitations/{invitation_id}/cancel",
+        headers=_auth(owner["access_token"]),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["data"]["cancelled"] is True
+
+
 def test_nonexistent_user_password_work_uses_the_same_dummy_hash_profile():
     # Models an attacker comparing login timings; source is OWASP Authentication Cheat Sheet guidance
     # to hash even when the account does not exist and avoid a quick-exit discrepancy factor.
