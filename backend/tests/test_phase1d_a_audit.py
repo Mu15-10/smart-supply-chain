@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -106,3 +107,68 @@ def test_audit_log_rejects_update_delete_and_truncate() -> None:
     with engine.begin() as connection:
         with pytest.raises(DBAPIError):
             connection.execute(text("TRUNCATE audit_log"))
+
+
+def test_nonexistent_login_subjects_are_counters_not_audit_rows() -> None:
+    # Models a distributed password-spraying attack over nonexistent accounts;
+    # source: manager's pre-auth aggregation requirement.
+    from app.main import write_pre_auth_audit
+
+    request = _request()
+    request.state.request_id = f"missing-aggregation-{uuid.uuid4().hex}"
+    with Session(engine) as db:
+        before = db.scalar(
+            select(AuditLog.id).where(
+                AuditLog.action == "login_failed", AuditLog.request_id == request.state.request_id
+            )
+        )
+    assert before is None
+    for index in range(500):
+        write_pre_auth_audit(
+            "login_failed",
+            request=request,
+            subject_email=f"missing-{index}@example.com",
+            target_id=None,
+        )
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.request_id == request.state.request_id)
+        ).all()
+    assert rows == []
+
+
+def test_existing_user_login_audit_is_one_row_per_user_and_ip_per_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Models repeated failures for one known user from one prefix; source: manager's aggregation requirement.
+    from app.main import write_pre_auth_audit
+
+    monkeypatch.setattr(main, "TRUSTED_PROXY_NETWORKS", (ipaddress.ip_network("10.0.0.0/8"),))
+    request = _request()
+    main.rds.flushdb()
+    request.state.request_id = f"known-user-aggregation-{uuid.uuid4().hex}"
+    for _ in range(3):
+        write_pre_auth_audit("login_failed", request=request, target_id="known-user-1")
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.request_id == request.state.request_id)
+        ).all()
+    assert len(rows) == 1
+
+
+def test_pre_auth_audit_global_row_cap_and_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Models a high-cardinality known-user attack; source: manager's configurable cap requirement.
+    from app.main import write_pre_auth_audit
+
+    monkeypatch.setattr(main.settings, "preauth_audit_max_rows_per_minute", 2)
+    main.rds.flushdb()
+    request = _request()
+    marker = f"cap-{uuid.uuid4().hex}-"
+    for index in range(10):
+        request.state.request_id = f"{marker}{index}"
+        write_pre_auth_audit("login_failed", request=request, target_id=f"known-user-{index}")
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "login_failed", AuditLog.request_id.like(f"{marker}%"))
+        ).all()
+        summaries = db.scalars(select(AuditLog).where(AuditLog.action == "preauth_events_dropped")).all()
+    assert len(rows) <= 2
+    assert summaries

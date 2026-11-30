@@ -49,6 +49,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "postgres: test requires PostgreSQL via TEST_DATABASE_URL")
+    config.addinivalue_line("markers", "slow: load or concurrency test for nightly/CI execution")
 
 
 @pytest.fixture(scope="session", autouse=True)

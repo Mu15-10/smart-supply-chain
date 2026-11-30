@@ -53,6 +53,29 @@ jobs:
       - run: pytest -s -q backend -rs
       - run: alembic upgrade head && alembic downgrade base && alembic upgrade head && alembic check
         working-directory: backend
+      - name: Create dedicated audit owner and application roles
+        working-directory: backend
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          url = os.environ["DATABASE_URL"].replace("+psycopg", "")
+          with psycopg.connect(url, autocommit=True) as connection:
+              with connection.cursor() as cursor:
+                  cursor.execute("ALTER TABLE audit_log OWNER TO ci")
+                  cursor.execute("DROP ROLE IF EXISTS audit_app")
+                  cursor.execute("DROP ROLE IF EXISTS audit_owner")
+                  cursor.execute("CREATE ROLE audit_owner LOGIN PASSWORD 'audit_owner'")
+                  cursor.execute("CREATE ROLE audit_app LOGIN PASSWORD 'audit_app'")
+                  cursor.execute("ALTER TABLE audit_log OWNER TO audit_owner")
+                  cursor.execute("GRANT USAGE ON SCHEMA public TO audit_app")
+                  cursor.execute("GRANT ALL ON audit_log TO audit_app")
+          PY
+      - name: Verify append-only audit role protection
+        env:
+          AUDIT_ROLE_DATABASE_URL: postgresql+psycopg://audit_app:audit_app@localhost:5432/supply
+        run: pytest -s -q backend/tests/test_phase1d_audit_role.py
 
   dependency-audit:
     runs-on: ubuntu-latest

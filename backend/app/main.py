@@ -41,6 +41,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .core.config import get_settings
@@ -54,7 +55,16 @@ ENVIRONMENT = settings.environment
 DATABASE_URL = settings.database_url
 JWT_SECRET = settings.jwt_secret
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+_engine_kwargs = {
+    "pool_pre_ping": settings.database_pool_pre_ping,
+    "pool_timeout": settings.database_pool_timeout_seconds,
+}
+if not DATABASE_URL.startswith("sqlite"):
+    _engine_kwargs.update(
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+    )
+engine = create_engine(DATABASE_URL, **_engine_kwargs)
 
 
 class Base(DeclarativeBase):
@@ -236,6 +246,9 @@ password_hash_semaphore = threading.BoundedSemaphore(settings.password_hash_conc
 password_hash_executor = ThreadPoolExecutor(
     max_workers=settings.password_hash_concurrency, thread_name_prefix="password-hash"
 )
+PASSWORD_HASH_IN_FLIGHT = 0
+PASSWORD_HASH_MAX_IN_FLIGHT = 0
+_password_hash_metrics_lock = threading.Lock()
 
 
 class PasswordHashBusy(RuntimeError):
@@ -245,9 +258,15 @@ class PasswordHashBusy(RuntimeError):
 def _run_password_operation(operation):
     if not password_hash_semaphore.acquire(timeout=settings.password_hash_acquire_timeout_seconds):
         raise PasswordHashBusy from None
+    global PASSWORD_HASH_IN_FLIGHT, PASSWORD_HASH_MAX_IN_FLIGHT
+    with _password_hash_metrics_lock:
+        PASSWORD_HASH_IN_FLIGHT += 1
+        PASSWORD_HASH_MAX_IN_FLIGHT = max(PASSWORD_HASH_MAX_IN_FLIGHT, PASSWORD_HASH_IN_FLIGHT)
     try:
         return password_hash_executor.submit(operation).result()
     finally:
+        with _password_hash_metrics_lock:
+            PASSWORD_HASH_IN_FLIGHT -= 1
         password_hash_semaphore.release()
 
 
@@ -330,6 +349,9 @@ try:
 except ValueError as exc:
     raise ValueError("TRUSTED_PROXY_CIDRS contains an invalid CIDR") from exc
 CLIENT_IP_FALLBACK_TOTAL: Counter[str] = Counter()
+AUDIT_WRITE_FAILURE_TOTAL: Counter[str] = Counter()
+PREAUTH_MISSING_TOTAL: Counter[str] = Counter()
+PREAUTH_DROPPED_TOTAL: Counter[str] = Counter()
 if ENVIRONMENT == "production" and not TRUSTED_PROXY_NETWORKS:
     logger.warning("TRUSTED_PROXY_CIDRS is empty in production; X-Forwarded-For will be ignored")
 try:
@@ -411,10 +433,19 @@ def integrity_error_handler(request, exc):
     return fastapi_json_response(409, {"error": "CONFLICT", "message": "RESOURCE_CONFLICT"})
 
 
-def fastapi_json_response(status_code: int, content: dict):
+@app.exception_handler(SQLAlchemyTimeoutError)
+def sqlalchemy_timeout_handler(request, exc):
+    return fastapi_json_response(
+        503,
+        {"error": "SERVICE_BUSY", "message": "SERVICE_BUSY"},
+        headers={"Retry-After": "1"},
+    )
+
+
+def fastapi_json_response(status_code: int, content: dict, headers: dict[str, str] | None = None):
     from fastapi.responses import JSONResponse
 
-    return JSONResponse(status_code=status_code, content=content)
+    return JSONResponse(status_code=status_code, content=content, headers=headers)
 
 
 def emit(db, tenant_id, event_type, aggregate_id, payload):
@@ -559,53 +590,6 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
-LOGIN_TOKEN_BUCKET_SCRIPT = "\n".join(
-    [
-        "local capacity = tonumber(ARGV[1])",
-        "local window = tonumber(ARGV[2])",
-        "local now = tonumber(ARGV[3])",
-        "local state = redis.call('HMGET', KEYS[1], 'tokens', 'timestamp')",
-        "local tokens = tonumber(state[1])",
-        "local timestamp = tonumber(state[2])",
-        "if not tokens or not timestamp then",
-        "  tokens = capacity",
-        "  timestamp = now",
-        "end",
-        "local refill = (now - timestamp) * capacity / window",
-        "tokens = math.min(capacity, tokens + math.max(0, refill))",
-        "if tokens < 1 then",
-        "  local retry = math.ceil((1 - tokens) * window / capacity)",
-        "  redis.call('EXPIRE', KEYS[1], window)",
-        "  return {0, math.max(1, retry)}",
-        "end",
-        "tokens = tokens - 1",
-        "redis.call('HSET', KEYS[1], 'tokens', tokens, 'timestamp', now)",
-        "redis.call('EXPIRE', KEYS[1], window)",
-        "return {1, 0}",
-    ]
-)
-
-
-def consume_login_global_bucket(key: str) -> None:
-    if not rds:
-        return
-    try:
-        result = rds.eval(
-            LOGIN_TOKEN_BUCKET_SCRIPT,
-            1,
-            key,
-            settings.login_global_max_per_window,
-            settings.login_global_window_seconds,
-            int(datetime.now(UTC).timestamp()),
-        )
-        if result and int(result[0]) == 0:
-            raise HTTPException(429, "TOO_MANY_ATTEMPTS", headers={"Retry-After": str(int(result[1]))})
-    except HTTPException:
-        raise
-    except (RedisError, OSError, ValueError, TypeError):
-        logger.warning("Redis global login bucket unavailable; continuing without global bucket")
-
-
 def _current_token_version(user_id: str) -> tuple[int, bool]:
     """Return (version, active) from PostgreSQL, the auth invalidation source of truth."""
     with Session(engine) as db:
@@ -729,6 +713,7 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "account_disabled": {"tokenVersion", "is_active"},
     "invitation_created": {"role"},
     "invitation_cancelled": {"reason"},
+    "preauth_events_dropped": {"result"},
 }
 
 
@@ -803,16 +788,50 @@ def write_audit(
 def write_pre_auth_audit(
     action: str, *, request: Request, subject_email: str | None = None, target_id: str | None = None
 ) -> None:
+    if action == "login_failed" and target_id is None:
+        # Nonexistent-account probes are high-cardinality attacker input. Keep a
+        # bounded Redis counter/metric instead of opening one DB transaction per email.
+        PREAUTH_MISSING_TOTAL["login_failed"] += 1
+        if rds is not None:
+            try:
+                counter_key = limiter_key("preauth-missing", datetime.now(UTC).strftime("%Y%m%d%H%M"))
+                hit_limit(counter_key, 60)
+            except (RedisError, OSError, ValueError, TypeError):
+                logger.error("Pre-auth missing-account counter failed")
+        return
+
     if rds is not None:
-        subject_key = subject_email.strip().lower() if subject_email else "unknown"
+        prefix = _audit_ip_fields(request)[0] or "unknown"
+        subject_key = target_id or prefix
         audit_key = limiter_key(
             "audit-preauth",
-            f"{action}:{subject_key}:{rate_limit_ip(get_client_ip(request))}",
+            f"{action}:{subject_key}:{prefix}",
         )
         try:
             # One event per action/account/IP per minute prevents audit-table flooding;
             # the login limiter still records and enforces every failed attempt.
             if not rds.set(audit_key, "1", ex=60, nx=True):
+                return
+            cap_key = limiter_key("audit-preauth-cap", datetime.now(UTC).strftime("%Y%m%d%H%M"))
+            count = int(rds.incr(cap_key))
+            if count == 1:
+                rds.expire(cap_key, 60)
+            if count > settings.preauth_audit_max_rows_per_minute:
+                PREAUTH_DROPPED_TOTAL[action] += 1
+                dropped_key = f"{cap_key}:summary"
+                if rds.set(dropped_key, "1", ex=60, nx=True):
+                    try:
+                        with Session(engine) as summary_db:
+                            write_audit(
+                                summary_db,
+                                "preauth_events_dropped",
+                                request=request,
+                                details={"result": "global_cap"},
+                            )
+                            summary_db.commit()
+                    except SQLAlchemyError:
+                        AUDIT_WRITE_FAILURE_TOTAL["preauth_events_dropped"] += 1
+                        logger.error("Pre-auth drop summary write failed")
                 return
         except (RedisError, OSError, ValueError, TypeError):
             logger.warning("Pre-auth audit rate limiter unavailable; writing event")
@@ -829,7 +848,8 @@ def write_pre_auth_audit(
             )
             audit_db.commit()
     except SQLAlchemyError:
-        logger.warning("Pre-auth audit write failed")
+        AUDIT_WRITE_FAILURE_TOTAL[action] += 1
+        logger.error("Pre-auth audit write failed", extra={"audit_action": action})
 
 
 def finish_idem(row, response):
@@ -1008,37 +1028,51 @@ def register(request: Request, x: Register):
 def login(request: Request, x: Login):
     email = str(x.email).strip().lower()
     ip = rate_limit_ip(get_client_ip(request))
-    consume_login_global_bucket(limiter_key("login-global", "all"))
     acct_key = limiter_key("login-fail:acct", f"{email}:{ip}")
     ip_key = limiter_key("login-fail:ip", ip)
     check_limit(ip_key, LOGIN_MAX_PER_IP)
     check_limit(acct_key, LOGIN_MAX_PER_ACCOUNT_IP)
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.email == email))
+        stored_hash = user.password_hash if user else DUMMY_PASSWORD_HASH
+        user_id = user.id if user else None
+        user_active = user.is_active if user else False
+
+    # Never hold a SQLAlchemy connection while Argon2 runs. Failed-login audit
+    # opens its own short transaction only after this read Session is closed.
+    try:
+        valid, needs_upgrade = _verify_password(x.password, stored_hash)
+    except PasswordHashBusy:
+        _auth_busy()
+    if user is None or not user_active or not valid:
+        hit_limit(ip_key)
+        hit_limit(acct_key)
+        write_pre_auth_audit(
+            "login_failed",
+            request=request,
+            subject_email=email if user is None else None,
+            target_id=user_id,
+        )
+        raise HTTPException(401, "INVALID_CREDENTIALS")
+    if rds:
         try:
-            valid, needs_upgrade = _verify_password(x.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+            rds.delete(acct_key)
+        except (RedisError, OSError):
+            logger.warning("Redis account limiter cleanup failed")
+    upgraded_hash = None
+    if needs_upgrade:
+        try:
+            upgraded_hash = _argon2_hash(x.password)
         except PasswordHashBusy:
             _auth_busy()
-        if not user or not user.is_active or not valid:
-            hit_limit(ip_key)
-            hit_limit(acct_key)
-            write_pre_auth_audit(
-                "login_failed",
-                request=request,
-                subject_email=email if user is None else None,
-                target_id=user.id if user else None,
-            )
-            raise HTTPException(401, "INVALID_CREDENTIALS")
-        if rds:
-            try:
-                rds.delete(acct_key)
-            except (RedisError, OSError):
-                logger.warning("Redis account limiter cleanup failed")
-        if needs_upgrade:
-            try:
-                user.password_hash = _argon2_hash(x.password)
-            except PasswordHashBusy:
-                _auth_busy()
+
+    # Re-open only for the short state-changing transaction.
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if user is None or not user.is_active:
+            raise HTTPException(401, "INVALID_CREDENTIALS") from None
+        if upgraded_hash is not None:
+            user.password_hash = upgraded_hash
         now = datetime.now(UTC)
         token = _access_token(user, now)
         raw_refresh = secrets.token_urlsafe(48)

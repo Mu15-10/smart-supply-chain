@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     service: str = "all"
     environment: str = "development"
     database_url: str = "sqlite:///./supply.db"
+    database_pool_size: int = Field(default=5, ge=1)
+    database_max_overflow: int = Field(default=10, ge=0)
+    database_pool_timeout_seconds: float = Field(default=5.0, gt=0)
+    database_pool_pre_ping: bool = True
     jwt_secret: str = Field(default="", min_length=32)
     redis_url: str = "redis://localhost:6379/0"
     mongo_url: str = "mongodb://localhost:27017"
@@ -28,8 +32,6 @@ class Settings(BaseSettings):
     login_max_per_ip: int = Field(default=20, gt=0)
     login_max_per_account_ip: int = Field(default=5, gt=0)
     login_window_seconds: int = Field(default=900, gt=0)
-    login_global_max_per_window: int = Field(default=120, gt=0)
-    login_global_window_seconds: int = Field(default=60, gt=0)
     registration_max_per_ip: int = Field(default=5, gt=0)
     refresh_max_per_ip: int = Field(default=30, gt=0)
     refresh_window_seconds: int = Field(default=60, gt=0)
@@ -45,6 +47,7 @@ class Settings(BaseSettings):
     audit_ip_hmac_key: str = "audit-ip-test-key-change-me"
     audit_subject_hmac_key: str = "audit-subject-test-key-change-me"
     audit_ip_key_id: str = "audit-ip-v1"
+    preauth_audit_max_rows_per_minute: int = Field(default=100, gt=0)
 
     @field_validator("environment")
     @classmethod
