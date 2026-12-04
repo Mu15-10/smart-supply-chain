@@ -59,6 +59,13 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_starttls: bool = True
     require_verified_email: bool | None = None
+    platform_admin_jwt_secret: str = Field(
+        default="CHANGE_ME_TEST_PLATFORM_JWT_SECRET_12345678901234567890", min_length=32
+    )
+    platform_admin_jwt_issuer: str = "madar-platform-auth"
+    platform_admin_jwt_audience: str = "madar-platform"
+    platform_admin_totp_encryption_key: str = "OJyTyepe6-qt7lRKszMahXDgSwZ5co7iGtFBtmwV2CE="
+    platform_admin_recovery_code_count: int = Field(default=10, ge=5, le=20)
 
     @field_validator("environment")
     @classmethod
@@ -102,6 +109,12 @@ class Settings(BaseSettings):
             raise ValueError("EMAIL_SENDER_BACKEND must be log or smtp")
         if self.email_sender_backend == "smtp" and self.email_from.endswith(".invalid"):
             raise ValueError("EMAIL_FROM must be configured for smtp delivery")
+        if self.environment == "production" and self.platform_admin_jwt_secret.startswith("CHANGE_ME_"):
+            raise ValueError("PLATFORM_ADMIN_JWT_SECRET must be replaced in production")
+        if self.environment == "production" and self.platform_admin_totp_encryption_key == (
+            "OJyTyepe6-qt7lRKszMahXDgSwZ5co7iGtFBtmwV2CE="
+        ):
+            raise ValueError("PLATFORM_ADMIN_TOTP_ENCRYPTION_KEY must be replaced in production")
 
 
 @lru_cache

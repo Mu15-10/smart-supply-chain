@@ -37,6 +37,8 @@ PUBLIC_ROUTE_WHITELIST: Final[frozenset[tuple[str, str]]] = frozenset(
         ("POST", "/auth/verify-email"),
         ("POST", "/auth/password-reset/request"),
         ("POST", "/auth/password-reset/confirm"),
+        ("POST", "/platform/auth/login"),
+        ("POST", "/platform/tenants/accept-invitation"),
     }
 )
 
@@ -61,6 +63,9 @@ ROUTE_POLICY_TABLE: Final[dict[tuple[str, str], RoutePolicy]] = {
     ("POST", "/auth/verify-email"): _policy((), False, "public"),
     ("POST", "/auth/password-reset/request"): _policy((), False, "public"),
     ("POST", "/auth/password-reset/confirm"): _policy((), False, "public"),
+    ("POST", "/platform/auth/login"): _policy((), False, "public"),
+    ("POST", "/platform/tenants/accept-invitation"): _policy((), False, "public"),
+    ("POST", "/platform/tenants/invitations"): _policy(("platform_admin",), False, "platform"),
     ("GET", "/users"): _policy(("admin",), True, "read"),
     ("PATCH", "/users/{user_id}"): _policy(("admin",), True, "write"),
     ("POST", "/suppliers"): _policy(("admin", "purchasing"), True, "write"),

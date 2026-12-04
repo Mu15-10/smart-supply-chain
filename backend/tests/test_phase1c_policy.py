@@ -7,11 +7,13 @@ from pydantic import ValidationError
 from app.core.policy import PUBLIC_ROUTE_WHITELIST, policy_for_route
 from app.main import (
     AcceptInvitation,
+    AcceptPlatformTenantInvitationIn,
     AdjustIn,
     ChangePasswordIn,
     InvitationIn,
     LineIn,
     Login,
+    PlatformTenantInvitationIn,
     POIn,
     ProductIn,
     RefreshIn,
@@ -37,6 +39,9 @@ GOLDEN_ROUTE_ROLES: dict[tuple[str, str], frozenset[str] | None] = {
     ("POST", "/auth/verify-email"): None,
     ("POST", "/auth/password-reset/request"): None,
     ("POST", "/auth/password-reset/confirm"): None,
+    ("POST", "/platform/auth/login"): None,
+    ("POST", "/platform/tenants/accept-invitation"): None,
+    ("POST", "/platform/tenants/invitations"): frozenset({"platform_admin"}),
     ("POST", "/auth/logout"): frozenset({"authenticated"}),
     ("POST", "/auth/change-password"): frozenset({"authenticated"}),
     ("POST", "/auth/logout-all"): frozenset({"authenticated"}),
@@ -76,6 +81,9 @@ def test_every_registered_method_path_has_central_policy_and_golden_entry():
             if expected_roles is None:
                 assert policy.access == "public"
                 assert key in PUBLIC_ROUTE_WHITELIST
+            elif policy.access == "platform":
+                assert not policy.requires_tenant
+                assert policy.roles == expected_roles
             else:
                 assert policy.requires_tenant
                 assert policy.roles == expected_roles
@@ -105,6 +113,14 @@ def test_metrics_is_an_explicit_allowlist_entry_but_not_a_registered_route():
         (Login, {"email": "x@example.com", "password": "Madar!Secure2026", "roles": ["admin"]}),
         (InvitationIn, {"email": "x@example.com", "role": "viewer", "tenant_id": "evil"}),
         (AcceptInvitation, {"token": "x" * 20, "password": "Madar!Secure2026", "display_name": "X", "is_active": True}),
+        (
+            PlatformTenantInvitationIn,
+            {"email": "x@example.com", "tenant_code": "tenant", "tenant_name": "Tenant", "tenant_id": "evil"},
+        ),
+        (
+            AcceptPlatformTenantInvitationIn,
+            {"token": "x" * 20, "password": "Madar!Secure2026", "display_name": "X", "roles": ["admin"]},
+        ),
         (RefreshIn, {"refresh_token": "x" * 20, "tenant_id": "evil"}),
         (ChangePasswordIn, {"current_password": "old", "new_password": "Madar!Secure2026", "tenant_id": "evil"}),
         (UserPatch, {"role": "viewer", "is_active": True, "tenant_id": "evil"}),

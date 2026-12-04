@@ -6,6 +6,7 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from app.core.policy import policy_for_route
 from app.main import app
 from tests.test_phase1c_policy import GOLDEN_ROUTE_ROLES
 
@@ -208,6 +209,9 @@ def test_real_http_role_matrix_covers_invitation_to_jwt_to_policy():
                 headers = {"Authorization": f"Bearer {fresh_login.json()['access_token']}"}
                 body = _role_matrix_body(route.path, role, suffix) if method in {"POST", "PUT", "PATCH"} else None
                 response = client.request(method, path, headers=headers, json=body)
+                if policy_for_route(method, route.path).access == "platform":
+                    assert response.status_code == 401, (key, role, response.status_code, response.text)
+                    continue
                 expected_forbidden = (
                     expected_roles is not None and "authenticated" not in expected_roles and role not in expected_roles
                 )

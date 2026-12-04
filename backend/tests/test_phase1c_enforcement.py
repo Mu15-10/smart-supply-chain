@@ -121,6 +121,12 @@ def test_generated_route_role_tenant_matrix(monkeypatch: pytest.MonkeyPatch, rol
         if policy.access == "public":
             enforce_route_policy(_request_for(route, method))
             continue
+        if policy.access == "platform":
+            # Customer JWT claims must not be accepted on the separate platform trust boundary.
+            with pytest.raises(HTTPException) as error:
+                enforce_route_policy(_request_for(route, method))
+            assert error.value.status_code == 401
+            continue
         key = (method, route.path)
         expected_roles = GOLDEN_ROUTE_ROLES[key]
         assert expected_roles is not None

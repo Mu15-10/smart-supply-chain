@@ -21,6 +21,7 @@ import jwt
 import redis
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -254,6 +255,46 @@ class EmailActionToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class PlatformAdmin(Base):
+    __tablename__ = "platform_admins"
+    __table_args__ = (UniqueConstraint("email", name="uq_platform_admin_email"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    email: Mapped[str] = mapped_column(String(255))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    totp_secret_ciphertext: Mapped[str] = mapped_column(String(512))
+    token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class PlatformAdminRecoveryCode(Base):
+    __tablename__ = "platform_admin_recovery_codes"
+    __table_args__ = (
+        UniqueConstraint("code_hash", name="uq_platform_recovery_code_hash"),
+        Index("ix_platform_recovery_admin", "platform_admin_id"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    platform_admin_id: Mapped[str] = mapped_column(ForeignKey("platform_admins.id"))
+    code_hash: Mapped[str] = mapped_column(String(64))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PlatformTenantInvitation(Base):
+    __tablename__ = "platform_tenant_invitations"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_platform_tenant_invitation_hash"),
+        UniqueConstraint("tenant_code", name="uq_platform_tenant_invitation_code"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    email: Mapped[str] = mapped_column(String(255))
+    tenant_code: Mapped[str] = mapped_column(String(80))
+    tenant_name: Mapped[str] = mapped_column(String(200))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
 password_hasher = PasswordHasher(
     time_cost=settings.argon2_time_cost,
     memory_cost=settings.argon2_memory_cost_kib,
@@ -352,6 +393,72 @@ def _access_token(user: User, now: datetime | None = None) -> str:
     )
 
 
+def _platform_access_token(admin: PlatformAdmin, now: datetime | None = None) -> str:
+    issued_at = now or datetime.now(UTC)
+    return jwt.encode(
+        {
+            "sub": admin.id,
+            "tv": admin.token_version,
+            "jti": str(uuid.uuid4()),
+            "iss": settings.platform_admin_jwt_issuer,
+            "aud": settings.platform_admin_jwt_audience,
+            "scope": "platform_admin",
+            "exp": issued_at + timedelta(minutes=ACCESS_TOKEN_MINUTES),
+        },
+        settings.platform_admin_jwt_secret,
+        algorithm="HS256",
+    )
+
+
+def _platform_auth(request: Request) -> dict:
+    authorization = request.headers.get("authorization")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "UNAUTHENTICATED")
+    try:
+        claims = jwt.decode(
+            authorization[7:],
+            settings.platform_admin_jwt_secret,
+            algorithms=["HS256"],
+            audience=settings.platform_admin_jwt_audience,
+            issuer=settings.platform_admin_jwt_issuer,
+            options={"require": ["sub", "tv", "exp", "iss", "aud", "jti", "scope"]},
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(401, "UNAUTHENTICATED") from None
+    if claims.get("scope") != "platform_admin":
+        raise HTTPException(403, "FORBIDDEN")
+    with Session(engine) as db:
+        admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == claims["sub"]))
+        if admin is None or not admin.is_active or admin.token_version != claims["tv"]:
+            raise HTTPException(401, "UNAUTHENTICATED")
+    return claims
+
+
+def _platform_totp_fernet() -> Fernet:
+    try:
+        return Fernet(settings.platform_admin_totp_encryption_key.encode())
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("PLATFORM_ADMIN_TOTP_ENCRYPTION_KEY_INVALID") from exc
+
+
+def _totp_code(secret: bytes, counter: int) -> str:
+    digest = hmac.new(secret, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+def _verify_totp(secret: bytes, code: str, now: datetime | None = None) -> bool:
+    if not re.fullmatch(r"\d{6}", code):
+        return False
+    counter = int((now or datetime.now(UTC)).timestamp()) // 30
+    return any(hmac.compare_digest(_totp_code(secret, counter + delta), code) for delta in (-1, 0, 1))
+
+
+def _recovery_code_hash(code: str) -> str:
+    return hmac.new(JWT_SECRET.encode(), code.encode(), hashlib.sha256).hexdigest()
+
+
 LOGIN_MAX_PER_IP = settings.login_max_per_ip
 LOGIN_MAX_PER_ACCOUNT_IP = settings.login_max_per_account_ip
 LOGIN_WINDOW_SECONDS = settings.login_window_seconds
@@ -395,6 +502,10 @@ def enforce_route_policy(request: Request):
         raise RuntimeError(f"No central policy for {request.method} {path}")
     if policy.access == "public":
         return None
+    if policy.access == "platform":
+        claims = _platform_auth(request)
+        request.state.platform_claims = claims
+        return claims
     claims = auth(request)
     if policy.requires_tenant and not claims.get("tenant_id"):
         raise HTTPException(401, "UNAUTHENTICATED")
@@ -991,6 +1102,24 @@ class PasswordResetConfirmIn(StrictInputModel):
     new_password: str = Field(min_length=10, max_length=128)
 
 
+class PlatformAdminLoginIn(StrictInputModel):
+    email: EmailStr
+    password: str = Field(max_length=128)
+    totp_code: str = Field(min_length=6, max_length=32)
+
+
+class PlatformTenantInvitationIn(StrictInputModel):
+    email: EmailStr
+    tenant_code: str = Field(min_length=2, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")
+    tenant_name: str = Field(min_length=2, max_length=200)
+
+
+class AcceptPlatformTenantInvitationIn(StrictInputModel):
+    token: str = Field(min_length=20, max_length=256)
+    password: str = Field(min_length=10, max_length=128)
+    display_name: str = Field(min_length=1, max_length=200)
+
+
 class RefreshIn(StrictInputModel):
     refresh_token: str = Field(min_length=20, max_length=256)
 
@@ -1271,6 +1400,123 @@ def login(request: Request, x: Login):
         )
         db.commit()
         return {"access_token": token, "refresh_token": raw_refresh, "token_type": "bearer", "roles": user.roles}
+
+
+@app.post("/platform/auth/login")
+def platform_admin_login(x: PlatformAdminLoginIn):
+    email = str(x.email).strip().lower()
+    with Session(engine) as db:
+        admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.email == email))
+        if admin is None or not admin.is_active:
+            raise HTTPException(401, "INVALID_CREDENTIALS")
+        valid, _ = _verify_password(x.password, admin.password_hash)
+        if not valid:
+            raise HTTPException(401, "INVALID_CREDENTIALS")
+        second_factor_valid = False
+        if x.totp_code.isdigit() and len(x.totp_code) == 6:
+            try:
+                encoded_secret = _platform_totp_fernet().decrypt(admin.totp_secret_ciphertext.encode())
+                secret = base64.b32decode(encoded_secret + b"=" * (-len(encoded_secret) % 8))
+            except (InvalidToken, binascii.Error):
+                raise HTTPException(503, "PLATFORM_AUTH_UNAVAILABLE") from None
+            second_factor_valid = _verify_totp(secret, x.totp_code)
+        else:
+            recovery = db.scalar(
+                select(PlatformAdminRecoveryCode)
+                .where(
+                    PlatformAdminRecoveryCode.platform_admin_id == admin.id,
+                    PlatformAdminRecoveryCode.code_hash == _recovery_code_hash(x.totp_code),
+                    PlatformAdminRecoveryCode.used_at.is_(None),
+                )
+                .with_for_update()
+            )
+            if recovery is not None:
+                recovery.used_at = datetime.now(UTC)
+                second_factor_valid = True
+        if not second_factor_valid:
+            raise HTTPException(401, "INVALID_CREDENTIALS")
+        token = _platform_access_token(admin)
+        db.commit()
+    return {"access_token": token, "token_type": "bearer", "scope": "platform_admin"}
+
+
+@app.post("/platform/tenants/invitations", status_code=201)
+def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Request):
+    raw = secrets.token_urlsafe(48)
+    email = str(x.email).strip().lower()
+    with Session(engine) as db:
+        if db.scalar(select(Tenant).where(Tenant.code == x.tenant_code)) is not None:
+            raise HTTPException(409, "TENANT_CODE_UNAVAILABLE")
+        if db.scalar(select(PlatformTenantInvitation).where(PlatformTenantInvitation.tenant_code == x.tenant_code)):
+            raise HTTPException(409, "TENANT_CODE_UNAVAILABLE")
+        invitation = PlatformTenantInvitation(
+            id=str(uuid.uuid4()),
+            email=email,
+            tenant_code=x.tenant_code,
+            tenant_name=x.tenant_name,
+            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            expires_at=datetime.now(UTC) + timedelta(hours=72),
+        )
+        db.add(invitation)
+        db.commit()
+        invitation_id = invitation.id
+    try:
+        email_sender.send(
+            OutgoingEmail(
+                to=email,
+                subject="Create your Madar tenant",
+                text=(
+                    f"Create your tenant with this one-time token: {raw}\n"
+                    f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
+                ),
+            )
+        )
+    except (OSError, smtplib.SMTPException):
+        logger.error("Platform tenant invitation delivery failed")
+        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+    result = {"id": invitation_id, "email": email, "tenant_code": x.tenant_code, "tenant_name": x.tenant_name}
+    if settings.return_invitation_token:
+        result["token"] = raw
+    return {"data": result}
+
+
+@app.post("/platform/tenants/accept-invitation", status_code=201)
+def accept_platform_tenant_invitation(x: AcceptPlatformTenantInvitationIn):
+    token_hash = hashlib.sha256(x.token.encode()).hexdigest()
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        invitation = db.scalar(
+            select(PlatformTenantInvitation).where(PlatformTenantInvitation.token_hash == token_hash).with_for_update()
+        )
+        if invitation is None or invitation.used_at is not None or invitation.expires_at.replace(tzinfo=UTC) <= now:
+            raise HTTPException(400, "TENANT_INVITATION_INVALID_OR_EXPIRED")
+        if db.scalar(select(Tenant).where(Tenant.code == invitation.tenant_code)) is not None:
+            raise HTTPException(409, "TENANT_CODE_UNAVAILABLE")
+        if db.scalar(select(User).where(User.email == invitation.email)) is not None:
+            raise HTTPException(409, "REGISTRATION_FAILED")
+        if password_is_weak(x.password, invitation.email):
+            raise HTTPException(422, "PASSWORD_TOO_WEAK")
+        try:
+            password_hash = _argon2_hash(x.password)
+        except PasswordHashBusy:
+            _auth_busy()
+        tenant = Tenant(id=str(uuid.uuid4()), code=invitation.tenant_code, name=invitation.tenant_name)
+        db.add(tenant)
+        db.flush()
+        user = User(
+            id=str(uuid.uuid4()),
+            tenant_id=tenant.id,
+            email=invitation.email,
+            display_name=x.display_name,
+            password_hash=password_hash,
+            roles=["admin"],
+            email_verified_at=now,
+        )
+        db.add(user)
+        invitation.used_at = now
+        db.commit()
+        result = {"id": user.id, "tenant_id": tenant.id, "email": user.email, "roles": user.roles}
+    return {"data": result}
 
 
 @app.post("/auth/refresh")
