@@ -282,10 +282,7 @@ class PlatformAdminRecoveryCode(Base):
 
 class PlatformTenantInvitation(Base):
     __tablename__ = "platform_tenant_invitations"
-    __table_args__ = (
-        UniqueConstraint("token_hash", name="uq_platform_tenant_invitation_hash"),
-        UniqueConstraint("tenant_code", name="uq_platform_tenant_invitation_code"),
-    )
+    __table_args__ = (UniqueConstraint("token_hash", name="uq_platform_tenant_invitation_hash"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     email: Mapped[str] = mapped_column(String(255))
     tenant_code: Mapped[str] = mapped_column(String(80))
@@ -308,6 +305,7 @@ password_hash_semaphore = threading.BoundedSemaphore(settings.password_hash_conc
 password_hash_executor = ThreadPoolExecutor(
     max_workers=settings.password_hash_concurrency, thread_name_prefix="password-hash"
 )
+email_outbox_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="email-outbox")
 PASSWORD_HASH_IN_FLIGHT = 0
 PASSWORD_HASH_MAX_IN_FLIGHT = 0
 _password_hash_metrics_lock = threading.Lock()
@@ -859,6 +857,7 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "password_reset_confirmed": set(),
     "platform_login_succeeded": set(),
     "platform_recovery_code_used": set(),
+    "platform_tenant_invitation_created": set(),
     "preauth_events_dropped": {"result"},
 }
 
@@ -1040,7 +1039,7 @@ def _issue_email_action_token(db: Session, user: User, purpose: str, ttl_minutes
     return raw
 
 
-def _send_user_action_email(email: str, purpose: str, raw_token: str) -> None:
+def _user_action_email(email: str, purpose: str, raw_token: str) -> OutgoingEmail:
     if purpose == "email_verification":
         path = "/auth/verify-email"
         subject = "Verify your Madar email address"
@@ -1051,14 +1050,47 @@ def _send_user_action_email(email: str, purpose: str, raw_token: str) -> None:
         message = f"Reset your password with this one-time token: {raw_token}"
     else:
         raise ValueError("EMAIL_ACTION_PURPOSE_INVALID")
-    # The token is delivered only through the configured EmailSender, never in an HTTP response.
-    email_sender.send(
-        OutgoingEmail(
-            to=email,
-            subject=subject,
-            text=f"{message}\nEndpoint: {settings.email_base_url}{path}",
+    return OutgoingEmail(
+        to=email,
+        subject=subject,
+        text=f"{message}\nEndpoint: {settings.email_base_url}{path}",
+    )
+
+
+def _queue_email(db: Session, tenant_id: str, aggregate_id: str, message: OutgoingEmail) -> str:
+    event_id = str(uuid.uuid4())
+    db.add(
+        Outbox(
+            id=event_id,
+            tenant_id=tenant_id,
+            event_type="email.send",
+            aggregate_id=aggregate_id,
+            payload={"to": message.to, "subject": message.subject, "text": message.text},
         )
     )
+    return event_id
+
+
+def _deliver_email_outbox_once() -> None:
+    with Session(engine) as db:
+        event = db.scalar(select(Outbox).where(Outbox.event_type == "email.send").order_by(Outbox.created_at))
+        if event is None:
+            return
+        message = OutgoingEmail(**event.payload)
+        try:
+            email_sender.send(message)
+        except (OSError, smtplib.SMTPException):
+            logger.error("Email outbox delivery failed; event retained", extra={"event_id": event.id})
+            return
+        db.delete(event)
+        db.commit()
+
+
+def _dispatch_email_outbox() -> None:
+    if ENVIRONMENT in {"development", "test"}:
+        _deliver_email_outbox_once()
+    else:
+        email_outbox_executor.submit(_deliver_email_outbox_once)
 
 
 class StrictInputModel(BaseModel):
@@ -1247,12 +1279,14 @@ def register(request: Request, x: Register):
         registered_tenant_id = tenant.id
         registered_email = user.email
         registered_roles = user.roles
+        _queue_email(
+            db,
+            tenant.id,
+            user.id,
+            _user_action_email(registered_email, "email_verification", verification_token),
+        )
         db.commit()
-    try:
-        _send_user_action_email(registered_email, "email_verification", verification_token)
-    except (OSError, smtplib.SMTPException):
-        logger.error("Verification email delivery failed")
-        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+    _dispatch_email_outbox()
     return {
         "data": {
             "id": registered_user_id,
@@ -1318,6 +1352,7 @@ def request_password_reset(x: PasswordResetRequestIn, request: Request):
             user_email = user.email
             raw_token = _issue_email_action_token(db, user, "password_reset", settings.password_reset_minutes)
             reset_user_id = user.id
+            _queue_email(db, user.tenant_id, user.id, _user_action_email(user_email, "password_reset", raw_token))
             db.commit()
         else:
             raw_token = None
@@ -1325,10 +1360,7 @@ def request_password_reset(x: PasswordResetRequestIn, request: Request):
             reset_user_id = None
     write_pre_auth_audit("password_reset_requested", request=request, target_id=reset_user_id)
     if user_email is not None and raw_token is not None:
-        try:
-            _send_user_action_email(user_email, "password_reset", raw_token)
-        except (OSError, smtplib.SMTPException):
-            logger.error("Password reset email delivery failed")
+        _dispatch_email_outbox()
     return {"data": {"accepted": True}}
 
 
@@ -1538,10 +1570,17 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
 def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Request):
     raw = secrets.token_urlsafe(48)
     email = str(x.email).strip().lower()
+    now = datetime.now(UTC)
     with Session(engine) as db:
         if db.scalar(select(Tenant).where(Tenant.code == x.tenant_code)) is not None:
             raise HTTPException(409, "TENANT_CODE_UNAVAILABLE")
-        if db.scalar(select(PlatformTenantInvitation).where(PlatformTenantInvitation.tenant_code == x.tenant_code)):
+        if db.scalar(
+            select(PlatformTenantInvitation).where(
+                PlatformTenantInvitation.tenant_code == x.tenant_code,
+                PlatformTenantInvitation.used_at.is_(None),
+                PlatformTenantInvitation.expires_at > now,
+            )
+        ):
             raise HTTPException(409, "TENANT_CODE_UNAVAILABLE")
         invitation = PlatformTenantInvitation(
             id=str(uuid.uuid4()),
@@ -1549,13 +1588,22 @@ def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Re
             tenant_code=x.tenant_code,
             tenant_name=x.tenant_name,
             token_hash=hashlib.sha256(raw.encode()).hexdigest(),
-            expires_at=datetime.now(UTC) + timedelta(hours=72),
+            expires_at=now + timedelta(hours=72),
         )
         db.add(invitation)
-        db.commit()
-        invitation_id = invitation.id
-    try:
-        email_sender.send(
+        write_audit(
+            db,
+            "platform_tenant_invitation_created",
+            request=request,
+            actor_user_id=getattr(request.state, "platform_claims", {}).get("sub"),
+            actor_type="platform_admin",
+            target_type="platform_tenant_invitation",
+            target_id=invitation.id,
+        )
+        _queue_email(
+            db,
+            "platform",
+            invitation.id,
             OutgoingEmail(
                 to=email,
                 subject="Create your Madar tenant",
@@ -1563,11 +1611,11 @@ def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Re
                     f"Create your tenant with this one-time token: {raw}\n"
                     f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
                 ),
-            )
+            ),
         )
-    except (OSError, smtplib.SMTPException):
-        logger.error("Platform tenant invitation delivery failed")
-        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+        db.commit()
+        invitation_id = invitation.id
+    _dispatch_email_outbox()
     result = {"id": invitation_id, "email": email, "tenant_code": x.tenant_code, "tenant_name": x.tenant_name}
     if settings.return_invitation_token:
         result["token"] = raw

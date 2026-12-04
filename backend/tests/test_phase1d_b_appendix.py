@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import secrets
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -89,6 +89,63 @@ def test_recovery_code_hash_uses_a_dedicated_key():
     expected = hmac.new(key.encode(), raw.encode(), hashlib.sha256).hexdigest()
     assert main._recovery_code_hash(raw) == expected
     assert main._recovery_code_hash(raw) != hmac.new(main.JWT_SECRET.encode(), raw.encode(), hashlib.sha256).hexdigest()
+
+
+def test_failed_platform_invitation_delivery_does_not_reserve_code(monkeypatch: pytest.MonkeyPatch):
+    # Models retryable invitation delivery and no orphan reservation; source is the manager's review.
+    email, secret = _create_platform_admin()
+    code = main._totp_code(secret, int(datetime.now(UTC).timestamp()) // 30)
+    login = client.post("/platform/auth/login", json={"email": email, "password": PASSWORD, "totp_code": code})
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    class FailingSender:
+        def send(self, _message: OutgoingEmail) -> None:
+            raise OSError("smtp down")
+
+    tenant_code = f"retry-{uuid.uuid4().hex[:10]}"
+    monkeypatch.setattr(main, "email_sender", FailingSender())
+    failed = client.post(
+        "/platform/tenants/invitations",
+        headers=headers,
+        json={"email": "retry@example.com", "tenant_code": tenant_code, "tenant_name": "Retry"},
+    )
+    assert failed.status_code == 201
+
+    sender = CapturingEmailSender()
+    monkeypatch.setattr(main, "email_sender", sender)
+    main._deliver_email_outbox_once()
+    assert sender.messages and sender.messages[-1].to == "retry@example.com"
+
+
+def test_expired_platform_invitation_does_not_reserve_code():
+    # Models lifecycle-based code reuse; source is the manager's review of pending-only uniqueness.
+    from app.main import PlatformTenantInvitation, Session, engine
+
+    tenant_code = f"expired-{uuid.uuid4().hex[:10]}"
+    with Session(engine) as db:
+        db.add(
+            PlatformTenantInvitation(
+                id=str(uuid.uuid4()),
+                email="expired@example.com",
+                tenant_code=tenant_code,
+                tenant_name="Expired",
+                token_hash=hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest(),
+                expires_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+        )
+        db.commit()
+    email, secret = _create_platform_admin()
+    code = main._totp_code(secret, int(datetime.now(UTC).timestamp()) // 30)
+    token = client.post("/platform/auth/login", json={"email": email, "password": PASSWORD, "totp_code": code}).json()[
+        "access_token"
+    ]
+    response = client.post(
+        "/platform/tenants/invitations",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"email": "new@example.com", "tenant_code": tenant_code, "tenant_name": "New"},
+    )
+    assert response.status_code == 201
 
 
 def test_password_reset_is_rate_limited_without_changing_generic_response(monkeypatch: pytest.MonkeyPatch):
