@@ -48,6 +48,17 @@ class Settings(BaseSettings):
     audit_subject_hmac_key: str = "audit-subject-test-key-change-me"
     audit_ip_key_id: str = "audit-ip-v1"
     preauth_audit_max_rows_per_minute: int = Field(default=100, gt=0)
+    email_sender_backend: str = "log"
+    email_from: str = "no-reply@example.invalid"
+    email_base_url: str = "http://localhost:5173"
+    email_verification_minutes: int = Field(default=30, gt=0)
+    password_reset_minutes: int = Field(default=30, gt=0)
+    smtp_host: str = "localhost"
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_starttls: bool = True
+    require_verified_email: bool | None = None
 
     @field_validator("environment")
     @classmethod
@@ -70,6 +81,8 @@ class Settings(BaseSettings):
             self.allow_public_registration = self.environment != "production"
         if self.return_invitation_token is None:
             self.return_invitation_token = self.environment != "production"
+        if self.require_verified_email is None:
+            self.require_verified_email = self.environment == "production"
 
     def validate_production(self) -> None:
         origins = [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
@@ -83,6 +96,12 @@ class Settings(BaseSettings):
             raise ValueError("ALLOW_PUBLIC_REGISTRATION must be false in production")
         if self.environment == "production" and self.return_invitation_token:
             raise ValueError("RETURN_INVITATION_TOKEN must be false in production")
+        if self.environment == "production" and self.email_sender_backend != "smtp":
+            raise ValueError("EMAIL_SENDER_BACKEND must be smtp in production")
+        if self.email_sender_backend not in {"log", "smtp"}:
+            raise ValueError("EMAIL_SENDER_BACKEND must be log or smtp")
+        if self.email_sender_backend == "smtp" and self.email_from.endswith(".invalid"):
+            raise ValueError("EMAIL_FROM must be configured for smtp delivery")
 
 
 @lru_cache

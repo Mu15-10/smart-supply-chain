@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import smtplib
 import threading
 import uuid
 from collections import Counter
@@ -46,10 +47,12 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .core.config import get_settings
 from .core.policy import policy_for_route, validate_route_policy_table
+from .email import EmailSender, OutgoingEmail, build_email_sender
 
 settings = get_settings()
 logging.basicConfig(level=settings.log_level)
 logger = logging.getLogger("madar.security")
+email_sender: EmailSender = build_email_sender(settings)
 SERVICE = settings.service
 ENVIRONMENT = settings.environment
 DATABASE_URL = settings.database_url
@@ -89,6 +92,7 @@ class User(Base):
     roles: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["viewer"])
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
 
 class RefreshToken(Base):
@@ -232,6 +236,22 @@ class Invitation(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+
+
+class EmailActionToken(Base):
+    __tablename__ = "email_action_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_email_action_token_hash"),
+        Index("ix_email_action_user_purpose", "user_id", "purpose"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    tenant_id: Mapped[str] = mapped_column(String(36))
+    purpose: Mapped[str] = mapped_column(String(40))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
 password_hasher = PasswordHasher(
@@ -872,6 +892,48 @@ def password_is_weak(value: str, email: str) -> bool:
     return False
 
 
+def _issue_email_action_token(db: Session, user: User, purpose: str, ttl_minutes: int) -> str:
+    now = datetime.now(UTC)
+    db.query(EmailActionToken).filter(
+        EmailActionToken.user_id == user.id,
+        EmailActionToken.purpose == purpose,
+        EmailActionToken.consumed_at.is_(None),
+    ).update({"consumed_at": now}, synchronize_session=False)
+    raw = secrets.token_urlsafe(48)
+    db.add(
+        EmailActionToken(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            purpose=purpose,
+            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            expires_at=now + timedelta(minutes=ttl_minutes),
+        )
+    )
+    return raw
+
+
+def _send_user_action_email(email: str, purpose: str, raw_token: str) -> None:
+    if purpose == "email_verification":
+        path = "/auth/verify-email"
+        subject = "Verify your Madar email address"
+        message = f"Verify your email with this one-time token: {raw_token}"
+    elif purpose == "password_reset":
+        path = "/auth/password-reset/confirm"
+        subject = "Reset your Madar password"
+        message = f"Reset your password with this one-time token: {raw_token}"
+    else:
+        raise ValueError("EMAIL_ACTION_PURPOSE_INVALID")
+    # The token is delivered only through the configured EmailSender, never in an HTTP response.
+    email_sender.send(
+        OutgoingEmail(
+            to=email,
+            subject=subject,
+            text=f"{message}\nEndpoint: {settings.email_base_url}{path}",
+        )
+    )
+
+
 class StrictInputModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -914,6 +976,19 @@ class AcceptInvitation(StrictInputModel):
     token: str = Field(min_length=20)
     password: str = Field(min_length=10, max_length=128)
     display_name: str = Field(min_length=1, max_length=200)
+
+
+class VerifyEmailIn(StrictInputModel):
+    token: str = Field(min_length=20, max_length=256)
+
+
+class PasswordResetRequestIn(StrictInputModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmIn(StrictInputModel):
+    token: str = Field(min_length=20, max_length=256)
+    new_password: str = Field(min_length=10, max_length=128)
 
 
 class RefreshIn(StrictInputModel):
@@ -1020,8 +1095,101 @@ def register(request: Request, x: Register):
             roles=["admin"],
         )
         db.add(user)
+        verification_token = _issue_email_action_token(
+            db, user, "email_verification", settings.email_verification_minutes
+        )
+        registered_user_id = user.id
+        registered_tenant_id = tenant.id
+        registered_email = user.email
+        registered_roles = user.roles
         db.commit()
-        return {"data": {"id": user.id, "tenant_id": tenant.id, "email": user.email, "roles": user.roles}}
+    try:
+        _send_user_action_email(registered_email, "email_verification", verification_token)
+    except (OSError, smtplib.SMTPException):
+        logger.error("Verification email delivery failed")
+        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+    return {
+        "data": {
+            "id": registered_user_id,
+            "tenant_id": registered_tenant_id,
+            "email": registered_email,
+            "roles": registered_roles,
+        }
+    }
+
+
+@app.post("/auth/verify-email")
+def verify_email(x: VerifyEmailIn):
+    token_hash = hashlib.sha256(x.token.encode()).hexdigest()
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        action = db.scalar(
+            select(EmailActionToken)
+            .where(
+                EmailActionToken.token_hash == token_hash,
+                EmailActionToken.purpose == "email_verification",
+            )
+            .with_for_update()
+        )
+        if action is None or action.consumed_at is not None or action.expires_at.replace(tzinfo=UTC) <= now:
+            raise HTTPException(400, "EMAIL_VERIFICATION_INVALID_OR_EXPIRED")
+        user = db.scalar(select(User).where(User.id == action.user_id, User.tenant_id == action.tenant_id))
+        if user is None:
+            raise HTTPException(400, "EMAIL_VERIFICATION_INVALID_OR_EXPIRED")
+        user.email_verified_at = now
+        action.consumed_at = now
+        db.commit()
+    return {"data": {"verified": True}}
+
+
+@app.post("/auth/password-reset/request", status_code=202)
+def request_password_reset(x: PasswordResetRequestIn):
+    # Models the anti-enumeration contract: every syntactically valid request has the same response.
+    email = str(x.email).strip().lower()
+    with Session(engine) as db:
+        user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
+        if user is not None:
+            user_email = user.email
+            raw_token = _issue_email_action_token(db, user, "password_reset", settings.password_reset_minutes)
+            db.commit()
+        else:
+            raw_token = None
+            user_email = None
+    if user_email is not None and raw_token is not None:
+        try:
+            _send_user_action_email(user_email, "password_reset", raw_token)
+        except (OSError, smtplib.SMTPException):
+            logger.error("Password reset email delivery failed")
+    return {"data": {"accepted": True}}
+
+
+@app.post("/auth/password-reset/confirm")
+def confirm_password_reset(x: PasswordResetConfirmIn, request: Request):
+    token_hash = hashlib.sha256(x.token.encode()).hexdigest()
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        action = db.scalar(
+            select(EmailActionToken)
+            .where(
+                EmailActionToken.token_hash == token_hash,
+                EmailActionToken.purpose == "password_reset",
+            )
+            .with_for_update()
+        )
+        if action is None or action.consumed_at is not None or action.expires_at.replace(tzinfo=UTC) <= now:
+            raise HTTPException(400, "PASSWORD_RESET_INVALID_OR_EXPIRED")
+        user = db.scalar(select(User).where(User.id == action.user_id, User.tenant_id == action.tenant_id))
+        if user is None or not user.is_active:
+            raise HTTPException(400, "PASSWORD_RESET_INVALID_OR_EXPIRED")
+        if password_is_weak(x.new_password, user.email):
+            raise HTTPException(422, "PASSWORD_TOO_WEAK")
+        try:
+            user.password_hash = _argon2_hash(x.new_password)
+        except PasswordHashBusy:
+            _auth_busy()
+        action.consumed_at = now
+        _bump_token_version(db, user, "password_changed", request)
+    return {"data": {"reset": True}}
 
 
 @app.post("/auth/login")
@@ -1044,7 +1212,12 @@ def login(request: Request, x: Login):
         valid, needs_upgrade = _verify_password(x.password, stored_hash)
     except PasswordHashBusy:
         _auth_busy()
-    if user is None or not user_active or not valid:
+    if (
+        user is None
+        or not user_active
+        or not valid
+        or (settings.require_verified_email and user.email_verified_at is None)
+    ):
         hit_limit(ip_key)
         hit_limit(acct_key)
         write_pre_auth_audit(
@@ -1289,6 +1462,7 @@ def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
             expires_at=datetime.now(UTC) + timedelta(hours=72),
         )
         db.add(invitation)
+        invitation_email = invitation.email
         write_audit(
             db,
             "invitation_created",
@@ -1308,12 +1482,26 @@ def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
         }
         if settings.return_invitation_token:
             result["token"] = raw
-        return Response(
-            content=json.dumps({"data": result}),
-            media_type="application/json",
-            headers={"Cache-Control": "no-store"},
-            status_code=201,
+    try:
+        email_sender.send(
+            OutgoingEmail(
+                to=invitation_email,
+                subject="You have been invited to Madar",
+                text=(
+                    f"Accept your invitation with this one-time token: {raw}\n"
+                    f"Endpoint: {settings.email_base_url}/auth/accept-invitation"
+                ),
+            )
         )
+    except (OSError, smtplib.SMTPException):
+        logger.error("Invitation email delivery failed")
+        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+    return Response(
+        content=json.dumps({"data": result}),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+        status_code=201,
+    )
 
 
 @app.post("/auth/invitations/{invitation_id}/cancel")
@@ -1365,6 +1553,7 @@ def accept_invitation(x: AcceptInvitation):
             display_name=x.display_name,
             password_hash=password_hash,
             roles=[invite.role],
+            email_verified_at=datetime.now(UTC),
         )
         db.add(user)
         invite.used_at = datetime.now(UTC)
