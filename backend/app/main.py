@@ -262,6 +262,7 @@ class PlatformAdmin(Base):
     email: Mapped[str] = mapped_column(String(255))
     password_hash: Mapped[str] = mapped_column(String(255))
     totp_secret_ciphertext: Mapped[str] = mapped_column(String(512))
+    last_used_totp_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
@@ -400,6 +401,7 @@ def _platform_access_token(admin: PlatformAdmin, now: datetime | None = None) ->
             "sub": admin.id,
             "tv": admin.token_version,
             "jti": str(uuid.uuid4()),
+            "iat": issued_at,
             "iss": settings.platform_admin_jwt_issuer,
             "aud": settings.platform_admin_jwt_audience,
             "scope": "platform_admin",
@@ -449,14 +451,22 @@ def _totp_code(secret: bytes, counter: int) -> str:
 
 
 def _verify_totp(secret: bytes, code: str, now: datetime | None = None) -> bool:
+    return _matching_totp_step(secret, code, now) is not None
+
+
+def _matching_totp_step(secret: bytes, code: str, now: datetime | None = None) -> int | None:
     if not re.fullmatch(r"\d{6}", code):
-        return False
+        return None
     counter = int((now or datetime.now(UTC)).timestamp()) // 30
-    return any(hmac.compare_digest(_totp_code(secret, counter + delta), code) for delta in (-1, 0, 1))
+    for delta in (-1, 0, 1):
+        candidate = counter + delta
+        if hmac.compare_digest(_totp_code(secret, candidate), code):
+            return candidate
+    return None
 
 
 def _recovery_code_hash(code: str) -> str:
-    return hmac.new(JWT_SECRET.encode(), code.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(settings.platform_admin_recovery_hmac_key.encode(), code.encode(), hashlib.sha256).hexdigest()
 
 
 LOGIN_MAX_PER_IP = settings.login_max_per_ip
@@ -844,6 +854,11 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "account_disabled": {"tokenVersion", "is_active"},
     "invitation_created": {"role"},
     "invitation_cancelled": {"reason"},
+    "email_verification_succeeded": set(),
+    "password_reset_requested": {"result"},
+    "password_reset_confirmed": set(),
+    "platform_login_succeeded": set(),
+    "platform_recovery_code_used": set(),
     "preauth_events_dropped": {"result"},
 }
 
@@ -881,6 +896,7 @@ def write_audit(
     *,
     request: Request | None = None,
     actor_user_id: str | None = None,
+    actor_type: str | None = None,
     tenant_id: str | None = None,
     target_type: str | None = None,
     target_id: str | None = None,
@@ -901,7 +917,7 @@ def write_audit(
         AuditLog(
             id=str(uuid.uuid4()),
             actor_user_id=actor_user_id,
-            actor_type="tenant_user" if actor_user_id else "system",
+            actor_type=actor_type or ("tenant_user" if actor_user_id else "system"),
             tenant_id=tenant_id,
             action=action,
             target_type=target_type,
@@ -1267,23 +1283,47 @@ def verify_email(x: VerifyEmailIn):
             raise HTTPException(400, "EMAIL_VERIFICATION_INVALID_OR_EXPIRED")
         user.email_verified_at = now
         action.consumed_at = now
+        write_audit(
+            db,
+            "email_verification_succeeded",
+            actor_user_id=user.id,
+            tenant_id=user.tenant_id,
+            target_type="user",
+            target_id=user.id,
+        )
         db.commit()
     return {"data": {"verified": True}}
 
 
 @app.post("/auth/password-reset/request", status_code=202)
-def request_password_reset(x: PasswordResetRequestIn):
+def request_password_reset(x: PasswordResetRequestIn, request: Request):
     # Models the anti-enumeration contract: every syntactically valid request has the same response.
     email = str(x.email).strip().lower()
+    keys = (
+        limiter_key("password-reset-ip", rate_limit_ip(get_client_ip(request))),
+        limiter_key("password-reset-email", email),
+    )
+    try:
+        check_limit(keys[0], settings.password_reset_max_per_ip)
+        check_limit(keys[1], settings.password_reset_max_per_email)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return {"data": {"accepted": True}}
+        raise
+    for key in keys:
+        hit_limit(key, settings.password_reset_window_seconds)
     with Session(engine) as db:
         user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
         if user is not None:
             user_email = user.email
             raw_token = _issue_email_action_token(db, user, "password_reset", settings.password_reset_minutes)
+            reset_user_id = user.id
             db.commit()
         else:
             raw_token = None
             user_email = None
+            reset_user_id = None
+    write_pre_auth_audit("password_reset_requested", request=request, target_id=reset_user_id)
     if user_email is not None and raw_token is not None:
         try:
             _send_user_action_email(user_email, "password_reset", raw_token)
@@ -1317,6 +1357,15 @@ def confirm_password_reset(x: PasswordResetConfirmIn, request: Request):
         except PasswordHashBusy:
             _auth_busy()
         action.consumed_at = now
+        write_audit(
+            db,
+            "password_reset_confirmed",
+            request=request,
+            actor_user_id=user.id,
+            tenant_id=user.tenant_id,
+            target_type="user",
+            target_id=user.id,
+        )
         _bump_token_version(db, user, "password_changed", request)
     return {"data": {"reset": True}}
 
@@ -1403,40 +1452,85 @@ def login(request: Request, x: Login):
 
 
 @app.post("/platform/auth/login")
-def platform_admin_login(x: PlatformAdminLoginIn):
+def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
     email = str(x.email).strip().lower()
+    ip = rate_limit_ip(get_client_ip(request))
+    ip_key = limiter_key("platform-login-ip", ip)
+    admin_key = limiter_key("platform-login-admin-ip", f"{email}:{ip}")
+    check_limit(ip_key, settings.platform_login_max_per_ip)
+    check_limit(admin_key, settings.platform_login_max_per_admin)
     with Session(engine) as db:
         admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.email == email))
-        if admin is None or not admin.is_active:
-            raise HTTPException(401, "INVALID_CREDENTIALS")
-        valid, _ = _verify_password(x.password, admin.password_hash)
-        if not valid:
-            raise HTTPException(401, "INVALID_CREDENTIALS")
-        second_factor_valid = False
-        if x.totp_code.isdigit() and len(x.totp_code) == 6:
+        stored_hash = admin.password_hash if admin is not None else DUMMY_PASSWORD_HASH
+        admin_id = admin.id if admin is not None else None
+        active = admin.is_active if admin is not None else False
+    try:
+        valid, _ = _verify_password(x.password, stored_hash)
+    except PasswordHashBusy:
+        _auth_busy()
+    if not valid or not active or admin_id is None:
+        hit_limit(ip_key, settings.platform_login_window_seconds)
+        hit_limit(admin_key, settings.platform_login_window_seconds)
+        raise HTTPException(401, "INVALID_CREDENTIALS")
+
+    totp_step: int | None = None
+    secret: bytes | None = None
+    if x.totp_code.isdigit() and len(x.totp_code) == 6:
+        with Session(engine) as db:
+            admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
+            if admin is None or not admin.is_active:
+                raise HTTPException(401, "INVALID_CREDENTIALS")
             try:
                 encoded_secret = _platform_totp_fernet().decrypt(admin.totp_secret_ciphertext.encode())
                 secret = base64.b32decode(encoded_secret + b"=" * (-len(encoded_secret) % 8))
             except (InvalidToken, binascii.Error):
                 raise HTTPException(503, "PLATFORM_AUTH_UNAVAILABLE") from None
-            second_factor_valid = _verify_totp(secret, x.totp_code)
-        else:
+            totp_step = _matching_totp_step(secret, x.totp_code)
+            if totp_step is None or (admin.last_used_totp_step is not None and totp_step <= admin.last_used_totp_step):
+                hit_limit(ip_key, settings.platform_login_window_seconds)
+                hit_limit(admin_key, settings.platform_login_window_seconds)
+                raise HTTPException(401, "INVALID_CREDENTIALS")
+            admin.last_used_totp_step = totp_step
+            write_audit(
+                db,
+                "platform_login_succeeded",
+                request=request,
+                actor_user_id=admin.id,
+                actor_type="platform_admin",
+                target_type="platform_admin",
+                target_id=admin.id,
+            )
+            token = _platform_access_token(admin)
+            db.commit()
+    else:
+        with Session(engine) as db:
+            admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == admin_id).with_for_update())
             recovery = db.scalar(
                 select(PlatformAdminRecoveryCode)
                 .where(
-                    PlatformAdminRecoveryCode.platform_admin_id == admin.id,
+                    PlatformAdminRecoveryCode.platform_admin_id == admin_id,
                     PlatformAdminRecoveryCode.code_hash == _recovery_code_hash(x.totp_code),
                     PlatformAdminRecoveryCode.used_at.is_(None),
                 )
                 .with_for_update()
             )
-            if recovery is not None:
-                recovery.used_at = datetime.now(UTC)
-                second_factor_valid = True
-        if not second_factor_valid:
-            raise HTTPException(401, "INVALID_CREDENTIALS")
-        token = _platform_access_token(admin)
-        db.commit()
+            if admin is None or not admin.is_active or recovery is None:
+                hit_limit(ip_key, settings.platform_login_window_seconds)
+                hit_limit(admin_key, settings.platform_login_window_seconds)
+                raise HTTPException(401, "INVALID_CREDENTIALS")
+            recovery.used_at = datetime.now(UTC)
+            write_audit(
+                db,
+                "platform_recovery_code_used",
+                request=request,
+                actor_user_id=admin.id,
+                actor_type="platform_admin",
+                target_type="platform_admin",
+                target_id=admin.id,
+            )
+            token = _platform_access_token(admin)
+            db.commit()
+    hit_limit(ip_key, settings.platform_login_window_seconds)
     return {"access_token": token, "token_type": "bearer", "scope": "platform_admin"}
 
 

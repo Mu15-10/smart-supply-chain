@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import secrets
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
+from app.core.config import Settings
+from app.email import CapturingEmailSender, OutgoingEmail, SmtpEmailSender
+
+client = TestClient(main.app)
+PASSWORD = "Madar!Platform2026"  # noqa: S105 — deterministic test credential
+
+
+def _create_platform_admin() -> tuple[str, bytes]:
+    email = f"appendix-admin-{uuid.uuid4().hex[:10]}@example.com"
+    secret = secrets.token_bytes(20)
+    encoded = base64.b32encode(secret).decode().rstrip("=")
+    from app.main import PlatformAdmin, Session, engine
+
+    with Session(engine) as db:
+        db.add(
+            PlatformAdmin(
+                id=str(uuid.uuid4()),
+                email=email,
+                password_hash=main._argon2_hash(PASSWORD),
+                totp_secret_ciphertext=main._platform_totp_fernet().encrypt(encoded.encode()).decode(),
+            )
+        )
+        db.commit()
+    return email, secret
+
+
+def test_platform_totp_replay_is_rejected():
+    # Models RFC 6238 one-time-step replay protection; source is the manager's 1-d-b security review.
+    email, secret = _create_platform_admin()
+    code = main._totp_code(secret, int(datetime.now(UTC).timestamp()) // 30)
+    first = client.post("/platform/auth/login", json={"email": email, "password": PASSWORD, "totp_code": code})
+    second = client.post("/platform/auth/login", json={"email": email, "password": PASSWORD, "totp_code": code})
+    assert first.status_code == 200
+    assert second.status_code == 401
+
+
+def test_platform_unknown_admin_runs_dummy_password_verification(monkeypatch: pytest.MonkeyPatch):
+    # Models constant-work pre-auth authentication; source is OWASP authentication guidance and the review.
+    calls: list[tuple[str, str]] = []
+
+    def spy(value: str, encoded: str) -> tuple[bool, bool]:
+        calls.append((value, encoded))
+        return False, False
+
+    monkeypatch.setattr(main, "_verify_password", spy)
+    response = client.post(
+        "/platform/auth/login",
+        json={"email": "not-present@example.com", "password": PASSWORD, "totp_code": "000000"},
+    )
+    assert response.status_code == 401
+    assert len(calls) == 1
+
+
+def test_platform_login_limiter_returns_429_without_locking_other_sources(monkeypatch: pytest.MonkeyPatch):
+    # Models bounded password/TOTP guessing; source is the manager's review and the existing Redis limiter contract.
+    email, _ = _create_platform_admin()
+    monkeypatch.setattr(main.settings, "platform_login_max_per_ip", 2, raising=False)
+    monkeypatch.setattr(main.settings, "platform_login_max_per_admin", 2, raising=False)
+    responses = [
+        client.post(
+            "/platform/auth/login",
+            json={"email": email, "password": PASSWORD, "totp_code": "000000"},
+            headers={"X-Forwarded-For": f"198.51.100.{index}"},
+        )
+        for index in range(1, 4)
+    ]
+    assert responses[-1].status_code == 429
+
+
+def test_recovery_code_hash_uses_a_dedicated_key():
+    # Models key separation between tenant JWT signing and recovery-code verification.
+    # Source is key-separation practice.
+    key = getattr(main.settings, "platform_admin_recovery_hmac_key", "")
+    assert key
+    raw = "RECOVERY-TEST-CODE"
+    expected = hmac.new(key.encode(), raw.encode(), hashlib.sha256).hexdigest()
+    assert main._recovery_code_hash(raw) == expected
+    assert main._recovery_code_hash(raw) != hmac.new(main.JWT_SECRET.encode(), raw.encode(), hashlib.sha256).hexdigest()
+
+
+def test_password_reset_is_rate_limited_without_changing_generic_response(monkeypatch: pytest.MonkeyPatch):
+    # Models abuse-resistant account recovery; source is the manager's anti-enumeration review.
+    sender = CapturingEmailSender()
+    monkeypatch.setattr(main, "email_sender", sender)
+    monkeypatch.setattr(main.settings, "password_reset_max_per_ip", 3, raising=False)
+    monkeypatch.setattr(main.settings, "password_reset_max_per_email", 3, raising=False)
+    email = f"reset-limit-{uuid.uuid4().hex[:10]}@example.com"
+    registered = client.post(
+        "/auth/register",
+        json={
+            "email": email,
+            "password": "Madar!Secure2026",
+            "display_name": "Reset limit",
+            "tenant_code": f"reset-{uuid.uuid4().hex[:10]}",
+            "tenant_name": "Reset tenant",
+        },
+    )
+    assert registered.status_code == 201
+    responses = [client.post("/auth/password-reset/request", json={"email": email}) for _ in range(8)]
+    assert all(response.status_code == 202 for response in responses)
+    reset_messages = [message for message in sender.messages if message.subject == "Reset your Madar password"]
+    assert len(reset_messages) <= 3
+
+
+def test_smtp_uses_verified_tls_context(monkeypatch: pytest.MonkeyPatch):
+    # Models certificate/hostname verification for STARTTLS; source is Python smtplib/ssl documentation.
+    calls: list[object] = []
+
+    class FakeSMTP:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> FakeSMTP:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def starttls(self, *, context: object) -> None:
+            calls.append(context)
+
+        def send_message(self, _message: object) -> None:
+            pass
+
+    monkeypatch.setattr("app.email.smtplib.SMTP", FakeSMTP)
+    settings = Settings(
+        environment="test",
+        jwt_secret="x" * 40,
+        email_sender_backend="smtp",
+        email_from="no-reply@example.com",
+        smtp_starttls=True,
+    )
+    SmtpEmailSender(settings).send(OutgoingEmail("to@example.com", "Subject", "Body"))
+    assert len(calls) == 1
+    assert calls[0] is not None
+
+
+def test_default_totp_key_is_rejected_outside_development_and_test():
+    # Models safe secret handling in staging; source is the manager's production-readiness review.
+    settings = Settings(environment="staging", jwt_secret="x" * 40)
+    with pytest.raises(ValueError, match="TOTP_ENCRYPTION_KEY"):
+        settings.validate_production()
+
+
+@pytest.mark.parametrize("password", ["password1234", "Password123!", "P@ssw0rd2026!", "letmein12345"])
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Pending manager approval of the >=100k common-password/normalization ADR; "
+        "implementation intentionally deferred."
+    ),
+)
+def test_contextual_common_passwords_are_rejected(password: str):
+    # Models common-password and predictable-pattern rejection; source is the manager's review.
+    assert main.password_is_weak(password, "owner@example.com")

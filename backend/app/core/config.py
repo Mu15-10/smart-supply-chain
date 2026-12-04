@@ -53,11 +53,16 @@ class Settings(BaseSettings):
     email_base_url: str = "http://localhost:5173"
     email_verification_minutes: int = Field(default=30, gt=0)
     password_reset_minutes: int = Field(default=30, gt=0)
+    password_reset_max_per_ip: int = Field(default=20, gt=0)
+    password_reset_max_per_email: int = Field(default=5, gt=0)
+    password_reset_window_seconds: int = Field(default=900, gt=0)
     smtp_host: str = "localhost"
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_starttls: bool = True
+    smtp_implicit_tls: bool = False
+    smtp_tls_verify: bool = True
     require_verified_email: bool | None = None
     platform_admin_jwt_secret: str = Field(
         default="CHANGE_ME_TEST_PLATFORM_JWT_SECRET_12345678901234567890", min_length=32
@@ -65,6 +70,10 @@ class Settings(BaseSettings):
     platform_admin_jwt_issuer: str = "madar-platform-auth"
     platform_admin_jwt_audience: str = "madar-platform"
     platform_admin_totp_encryption_key: str = "OJyTyepe6-qt7lRKszMahXDgSwZ5co7iGtFBtmwV2CE="
+    platform_admin_recovery_hmac_key: str = "CHANGE_ME_TEST_PLATFORM_RECOVERY_HMAC_12345678901234567890"
+    platform_login_max_per_ip: int = Field(default=20, gt=0)
+    platform_login_max_per_admin: int = Field(default=5, gt=0)
+    platform_login_window_seconds: int = Field(default=900, gt=0)
     platform_admin_recovery_code_count: int = Field(default=10, ge=5, le=20)
 
     @field_validator("environment")
@@ -115,6 +124,16 @@ class Settings(BaseSettings):
             "OJyTyepe6-qt7lRKszMahXDgSwZ5co7iGtFBtmwV2CE="
         ):
             raise ValueError("PLATFORM_ADMIN_TOTP_ENCRYPTION_KEY must be replaced in production")
+        if self.environment not in {"development", "test"} and self.platform_admin_totp_encryption_key == (
+            "OJyTyepe6-qt7lRKszMahXDgSwZ5co7iGtFBtmwV2CE="
+        ):
+            raise ValueError("PLATFORM_ADMIN_TOTP_ENCRYPTION_KEY must be replaced outside development/test")
+        if (
+            self.environment == "production"
+            and self.smtp_username
+            and not ((self.smtp_starttls or self.smtp_implicit_tls) and self.smtp_tls_verify)
+        ):
+            raise ValueError("SMTP credentials require verified TLS in production")
 
 
 @lru_cache

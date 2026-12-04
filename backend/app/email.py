@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import ssl
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from email.message import EmailMessage as StdlibEmailMessage
@@ -45,9 +46,16 @@ class SmtpEmailSender(EmailSender):
         email["To"] = message.to
         email["Subject"] = message.subject
         email.set_content(message.text)
-        with smtplib.SMTP(self._settings.smtp_host, self._settings.smtp_port, timeout=10) as smtp:
-            if self._settings.smtp_starttls:
-                smtp.starttls()
+        context = ssl.create_default_context()
+        if self._settings.smtp_implicit_tls:
+            smtp: smtplib.SMTP = smtplib.SMTP_SSL(
+                self._settings.smtp_host, self._settings.smtp_port, timeout=10, context=context
+            )
+        else:
+            smtp = smtplib.SMTP(self._settings.smtp_host, self._settings.smtp_port, timeout=10)
+        with smtp:
+            if self._settings.smtp_starttls and not self._settings.smtp_implicit_tls:
+                smtp.starttls(context=context)
             if self._settings.smtp_username:
                 smtp.login(self._settings.smtp_username, self._settings.smtp_password)
             smtp.send_message(email)
