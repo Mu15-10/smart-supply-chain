@@ -30,6 +30,12 @@ class Target:
 
 # Only the two genuinely equivalent mutants remain classified after the corruption tests.
 SURVIVOR_CLASSES: dict[str, str] = {
+    "backend/app/main.py::verify_email::1": (
+        "equivalent: the unique action token resolves to a globally unique User.id"
+    ),
+    "backend/app/main.py::confirm_password_reset::1": (
+        "equivalent: the unique action token resolves to a globally unique User.id"
+    ),
     "backend/app/main.py::change_password::1": (
         "equivalent: the verified JWT sub and tenant_id jointly identify the user"
     ),
