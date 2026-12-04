@@ -13,6 +13,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.create_unique_constraint(
-        "uq_platform_tenant_invitation_code", "platform_tenant_invitations", ["tenant_code"]
-    )
+    op.create_unique_constraint("uq_platform_tenant_invitation_code", "platform_tenant_invitations", ["tenant_code"])

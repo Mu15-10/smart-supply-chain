@@ -858,6 +858,8 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "platform_login_succeeded": set(),
     "platform_recovery_code_used": set(),
     "platform_tenant_invitation_created": set(),
+    "platform_tenant_invitation_resent": set(),
+    "platform_tenant_invitation_cancelled": set(),
     "preauth_events_dropped": {"result"},
 }
 
@@ -1620,6 +1622,97 @@ def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Re
     if settings.return_invitation_token:
         result["token"] = raw
     return {"data": result}
+
+
+@app.get("/platform/tenants/invitations")
+def list_platform_tenant_invitations():
+    with Session(engine) as db:
+        invitations = db.scalars(
+            select(PlatformTenantInvitation).order_by(PlatformTenantInvitation.created_at.desc())
+        ).all()
+    return {
+        "data": [
+            {
+                "id": invitation.id,
+                "email": invitation.email,
+                "tenant_code": invitation.tenant_code,
+                "tenant_name": invitation.tenant_name,
+                "expires_at": invitation.expires_at,
+                "used": invitation.used_at is not None,
+            }
+            for invitation in invitations
+        ]
+    }
+
+
+@app.post("/platform/tenants/invitations/{invitation_id}/resend")
+def resend_platform_tenant_invitation(invitation_id: str, request: Request):
+    raw = secrets.token_urlsafe(48)
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        invitation = db.scalar(
+            select(PlatformTenantInvitation).where(PlatformTenantInvitation.id == invitation_id).with_for_update()
+        )
+        if invitation is None or invitation.used_at is not None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
+        invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        invitation.expires_at = now + timedelta(hours=72)
+        invitation_tenant_code = invitation.tenant_code
+        invitation_tenant_name = invitation.tenant_name
+        db.query(Outbox).filter(Outbox.event_type == "email.send", Outbox.aggregate_id == invitation.id).delete(
+            synchronize_session=False
+        )
+        write_audit(
+            db,
+            "platform_tenant_invitation_resent",
+            request=request,
+            actor_user_id=getattr(request.state, "platform_claims", {}).get("sub"),
+            actor_type="platform_admin",
+            target_type="platform_tenant_invitation",
+            target_id=invitation.id,
+        )
+        _queue_email(
+            db,
+            "platform",
+            invitation.id,
+            OutgoingEmail(
+                to=invitation.email,
+                subject="Create your Madar tenant",
+                text=(
+                    f"Create your tenant with this one-time token: {raw}\n"
+                    f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
+                ),
+            ),
+        )
+        db.commit()
+    _dispatch_email_outbox()
+    result = {"id": invitation_id, "tenant_code": invitation_tenant_code, "tenant_name": invitation_tenant_name}
+    if settings.return_invitation_token:
+        result["token"] = raw
+    return {"data": result}
+
+
+@app.post("/platform/tenants/invitations/{invitation_id}/cancel")
+def cancel_platform_tenant_invitation(invitation_id: str, request: Request):
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        invitation = db.scalar(
+            select(PlatformTenantInvitation).where(PlatformTenantInvitation.id == invitation_id).with_for_update()
+        )
+        if invitation is None or invitation.used_at is not None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
+        invitation.used_at = now
+        write_audit(
+            db,
+            "platform_tenant_invitation_cancelled",
+            request=request,
+            actor_user_id=getattr(request.state, "platform_claims", {}).get("sub"),
+            actor_type="platform_admin",
+            target_type="platform_tenant_invitation",
+            target_id=invitation.id,
+        )
+        db.commit()
+    return {"data": {"cancelled": True}}
 
 
 @app.post("/platform/tenants/accept-invitation", status_code=201)
