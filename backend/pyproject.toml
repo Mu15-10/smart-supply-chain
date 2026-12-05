@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "smart-supply-chain-mvp"
 version = "0.1.0"
-dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "sqlalchemy>=2.0,<3", "psycopg[binary]>=3.2,<4", "pymongo>=4.8,<5", "redis>=5,<6", "PyJWT>=2.9,<3", "argon2-cffi>=25.1,<26", "cryptography>=43,<51", "pydantic-settings>=2.6,<3", "alembic>=1.14,<2", "email-validator==2.4.0"]
+requires-python = ">=3.12,<3.13"
+dependencies = ["fastapi>=0.115,<0.162", "uvicorn[standard]>=0.30,<1", "sqlalchemy>=2.0,<3", "psycopg[binary]>=3.2,<4", "pymongo>=4.8,<5", "redis>=5,<6", "PyJWT>=2.9,<3", "argon2-cffi>=25.1,<26", "cryptography>=43,<51", "pydantic-settings>=2.6,<3", "alembic>=1.14,<2", "email-validator==2.4.0"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
@@ -14,6 +15,15 @@ include = ["app*"]
 pythonpath = ["."]
 markers = [
     "postgres: test requires PostgreSQL via TEST_DATABASE_URL",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27,<1",
+    "mypy>=1.13,<2",
+    "pip-audit>=2.7,<3",
+    "pytest>=8.3,<9",
+    "ruff>=0.8,<1",
 ]
 
 [tool.ruff]
