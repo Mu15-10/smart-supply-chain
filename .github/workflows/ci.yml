@@ -74,7 +74,7 @@ jobs:
       - name: Create dedicated audit owner and application roles
         working-directory: backend
         run: |
-          python - <<'PY'
+          uv run --locked python - <<'PY'
           import os
           import psycopg
 
@@ -93,7 +93,7 @@ jobs:
       - name: Verify append-only audit role protection
         env:
           AUDIT_ROLE_DATABASE_URL: postgresql+psycopg://audit_app:audit_app@localhost:5432/supply
-        run: pytest -s -q backend/tests/test_phase1d_audit_role.py
+        run: uv run --locked pytest -s -q tests/test_phase1d_audit_role.py
 
   dependency-audit:
     runs-on: ubuntu-latest
