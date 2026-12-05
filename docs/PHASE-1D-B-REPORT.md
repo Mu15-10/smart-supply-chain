@@ -1,9 +1,9 @@
 # Phase 1-d-b Report — Email Recovery and Platform Administration
 
 - **Status:** Implementation complete; awaiting manager acceptance
-- **Scope:** EmailSender abstraction, email verification, password recovery, email invitations, platform-admin trust boundary, TOTP, recovery codes, and platform-mediated tenant provisioning
-- **Commits:** `e579165` (email/recovery), `d6806f5` (platform admin/TOTP), `105f78b` (tenant predicate manifest/classification remediation)
-- **CI:** [GitHub Actions run 47336411853](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47336411853) — successful on `105f78b0a3a2fe2041833456c96e2ad6eabe0b84`
+- **Scope:** EmailSender abstraction, email verification, password recovery, email invitations, platform-admin trust boundary, TOTP, recovery codes, platform-mediated tenant provisioning, transactional outbox, and second-factor hardening
+- **Commits:** `e579165` (email/recovery), `d6806f5` (platform admin/TOTP), `105f78b` (tenant predicate manifest/classification remediation), `11844b7` (transactional email outbox), `a44e2ea` (platform second-factor limiter, audit events, and reflective settings validation)
+- **CI:** [GitHub Actions run 47533173451](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47533173451) — successful on `a44e2eae83424b11bf3eb06674e8be30ff294df4`
 
 ## Delivered
 
@@ -35,6 +35,22 @@ discovered=26 tested=19 classified=7
 
 The 19 mutants were detected by tests. The seven survivors are explicitly classified equivalent because of globally unique user/action identities or the tenant-scoped idempotency uniqueness constraint. There are zero unclassified survivors and zero remaining unclassified test-gap survivors.
 
+## Appendix 1-d-b hardening
+
+### Transactional email outbox
+
+Email delivery is queued as an intent rather than a rendered message or raw token. Migration `009_outbox_delivery_state` adds delivery status, attempts, backoff, lease, and last-error state. PostgreSQL `FOR UPDATE SKIP LOCKED` provides atomic claims between workers; transient SMTP errors are retried with backoff, permanent/poison recipients are dead-lettered, and a periodic worker is enabled for staging and production. Invitation quotas are distributed per tenant and recipient. The worker generates action tokens at delivery time and stores only the resulting hash in the database.
+
+Regression coverage includes poison-recipient dead-lettering, two concurrent workers without duplicate delivery, absence of raw tokens/rendered bodies, and transient failure followed by backoff expiry and successful delivery after worker restart.
+
+### Platform second-factor limiter and audit
+
+After a correct platform-admin password, second-factor failures are limited in distributed Redis by `admin_id` and window, while the existing per-IP limiter remains in place. This prevents distributed guessing from bypassing an admin-level control without globally locking an administrator because of unknown-account traffic. New append-only audit events cover `platform_login_failed`, `platform_second_factor_failed`, and `platform_login_limiter_tripped`; event details use the existing request metadata contract (`ip_prefix`, `ip_hash`, and `request_id`) and do not include raw email, token, or secret values.
+
+### Settings validation
+
+Sensitive key/secret/password/HMAC settings are checked reflectively outside development/test: unsafe defaults are rejected, minimum length is enforced, duplicate sensitive values are rejected, and signing/encryption keys cannot be equal. This prevents newly added sensitive settings from silently bypassing the production validation list.
+
 ## Verification evidence
 
 The targeted PostgreSQL/Redis-backed route and authorization suite completed with the bootstrap dialect proof:
@@ -51,15 +67,15 @@ INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 No new upgrade operations detected.
 ```
 
-The full suite previously completed on the same real PostgreSQL/Redis setup as `205 passed, 1 skipped`; the skipped test is the dedicated database-role proof when the special role-proof URL is not supplied locally. CI supplies that setup. Ruff, format, and mypy were clean before the manifest commit, and the CI run above completed successfully.
+The full suite completed on the same real PostgreSQL/Redis setup as `218 passed, 1 skipped, 4 xfailed`; the four strict xfails are the explicitly deferred password-policy ADR cases. The skipped test is the dedicated database-role proof when the special role-proof URL is not supplied locally. CI supplies the PostgreSQL/Redis services and completed successfully on `a44e2ea`. Ruff, format, mypy, Alembic checks, and the CI security jobs were green in that run.
 
 ## Known constraints and follow-up gates
 
 1. **Initial platform-admin bootstrap:** production currently has no user-facing bootstrap CLI or documented one-time provisioning command; the test helper inserts the first admin directly. A production bootstrap mechanism must be added or documented before go-live, with one-time use, no plaintext TOTP/recovery-code persistence, and an operational rotation/revocation procedure.
 2. **TOTP/recovery lifecycle management:** login and one-time recovery-code consumption are implemented, but authenticated enrollment, rotation, revocation, and replacement-code issuance endpoints are not yet implemented. This remains a follow-up security unit, not an acceptance claim in this report.
-3. **Audit events:** the shared append-only audit system is implemented in 1-d-a, but dedicated audit event coverage for email verification, password-reset request/confirmation, platform-admin login, recovery-code use, and tenant provisioning should be added before go-live if those events are required by the operating policy.
+3. **Audit event breadth:** the new platform-login, second-factor, and limiter-trip events are covered here. The operating policy should still decide whether email verification, password-reset request/confirmation, recovery-code use, and tenant provisioning require additional dedicated event types before go-live.
 4. **Email delivery operations:** SMTP connectivity, DNS reputation, bounce handling, and provider credentials were not exercised against a real external SMTP provider in this sandbox. The SMTP implementation and configuration validation are covered; provider acceptance remains an operational staging check.
 5. **Global email uniqueness:** email remains globally unique by product decision and is documented as a known constraint.
-6. **Process-local diagnostics:** capturing/logging senders and local counters are test/development facilities; they are not multi-worker delivery or observability guarantees.
+6. **Process-local diagnostics:** capturing/logging senders and local counters are test/development facilities; they are not multi-worker delivery or observability guarantees. In particular, fallback/limiter counters are not a multi-worker Prometheus guarantee until the monitoring phase.
 
-**Gate:** This report does not authorize a later phase. Manager acceptance is required after reviewing the evidence and the four listed go-live follow-ups, especially bootstrap and TOTP/recovery lifecycle management.
+**Gate:** This report does not authorize a later phase. Manager acceptance is required after reviewing the evidence and the listed go-live follow-ups, especially bootstrap and TOTP/recovery lifecycle management. No 1-d-c work is started by this report.
