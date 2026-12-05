@@ -323,7 +323,7 @@ def test_action_token_expiry_starts_when_worker_renders(monkeypatch):
                 tenant_id=tenant_id,
                 email="token-expiry@example.com",
                 display_name="Token expiry",
-                password_hash="unused",
+                password_hash="unused",  # noqa: S106 — non-auth fixture value, never used for login.
                 roles=["admin"],
             )
         )

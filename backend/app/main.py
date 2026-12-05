@@ -1286,7 +1286,9 @@ def _render_email_intent(db: Session, event: Outbox) -> tuple[OutgoingEmail, str
         ttl_minutes = int(
             payload.get(
                 "ttl_minutes",
-                settings.email_verification_minutes if template == "email_verification" else settings.password_reset_minutes,
+                settings.email_verification_minutes
+                if template == "email_verification"
+                else settings.password_reset_minutes,
             )
         )
         action.expires_at = datetime.now(UTC) + timedelta(minutes=ttl_minutes)
@@ -1355,7 +1357,7 @@ def _deliver_email_outbox_once() -> str | None:
             return None
     try:
         email_sender.send(message)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — sender boundary must classify every failure as retryable.
         with Session(engine) as db:
             event = db.get(Outbox, event_id)
             if event is not None:
@@ -2270,9 +2272,7 @@ def patch_user(user_id: str, x: UserPatch, request: Request, c=Depends(auth)):
 @app.post("/auth/invitations", status_code=201)
 def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
     invitation_email = str(x.email).strip().lower()
-    _enforce_invitation_quota(
-        c["tenant_id"], invitation_email, actor_id=c["sub"], request=request
-    )
+    _enforce_invitation_quota(c["tenant_id"], invitation_email, actor_id=c["sub"], request=request)
     with Session(engine) as db:
         invitation = Invitation(
             id=str(uuid.uuid4()),

@@ -61,9 +61,9 @@ jobs:
           assert client.get("/health/live").status_code == 200
           assert client.get("/openapi.json").status_code == 200
           PY
-      - run: uv run --locked ruff check app
+      - run: uv run --locked ruff check .
         working-directory: backend
-      - run: uv run --locked ruff format --check app
+      - run: uv run --locked ruff format --check .
         working-directory: backend
       - run: uv run --locked mypy app --ignore-missing-imports
         working-directory: backend

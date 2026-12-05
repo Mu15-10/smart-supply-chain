@@ -1,7 +1,8 @@
 """Add durable delivery state to transactional email outbox."""
 
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "009_outbox_delivery"
 down_revision = "008_invite_lifecycle"

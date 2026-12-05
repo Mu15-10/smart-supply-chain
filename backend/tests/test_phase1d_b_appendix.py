@@ -12,8 +12,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 from sqlalchemy import select
+from starlette.requests import Request
 
 from app import main
 from app.core.config import Settings
