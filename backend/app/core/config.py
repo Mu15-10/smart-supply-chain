@@ -2,8 +2,10 @@
 
 import os
 from functools import lru_cache
+from typing import get_args, get_origin
 
 from pydantic import Field, field_validator, model_validator
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -146,29 +148,39 @@ class Settings(BaseSettings):
             raise ValueError("SMTP credentials require verified TLS in production")
         self.validate_secret_settings()
 
+    @classmethod
+    def sensitive_string_fields(cls) -> set[str]:
+        """Return name-marked string/SecretStr fields; numeric limits are never secrets."""
+        sensitive_names: set[str] = set()
+        for name, field in cls.model_fields.items():
+            annotation = field.annotation
+            annotation_args = get_args(annotation) if get_origin(annotation) else (annotation,)
+            is_string = any(item in {str, SecretStr} for item in annotation_args)
+            if is_string and any(marker in name.lower() for marker in ("key", "secret", "password", "hmac")):
+                if not name.lower().endswith("_key_id"):
+                    sensitive_names.add(name)
+        return sensitive_names
+
     def validate_secret_settings(self) -> None:
-        """Validate sensitive settings by field name so new secrets cannot bypass the gate."""
+        """Validate marked string secrets without confusing numeric limits for credentials."""
         if self.environment in {"development", "test"}:
             return
-        sensitive_names = {
-            name
-            for name in type(self).model_fields
-            if any(marker in name.lower() for marker in ("key", "secret", "password", "hmac"))
-            and not name.lower().endswith("_key_id")
-        }
+        sensitive_names = type(self).sensitive_string_fields()
         values: dict[str, str] = {}
         for name in sorted(sensitive_names):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value:
+            raw_value = value.get_secret_value() if isinstance(value, SecretStr) else value
+            if not isinstance(raw_value, str) or not raw_value:
                 if name == "smtp_password" and not self.smtp_username:
                     continue
                 raise ValueError(f"{name.upper()} must be configured outside development/test")
             default = type(self).model_fields[name].default
-            if default not in (None, "") and value == default:
+            default_value = default.get_secret_value() if isinstance(default, SecretStr) else default
+            if default_value not in (None, "") and raw_value == default_value:
                 raise ValueError(f"{name.upper()} must not use the default outside development/test")
-            if len(value) < 32:
+            if len(raw_value) < 32:
                 raise ValueError(f"{name.upper()} must be at least 32 characters")
-            values[name] = value
+            values[name] = raw_value
         duplicates = {value for value in values.values() if list(values.values()).count(value) > 1}
         if duplicates:
             raise ValueError("Sensitive signing/encryption keys must be distinct")

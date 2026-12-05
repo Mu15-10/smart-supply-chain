@@ -3,7 +3,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import secrets
+import subprocess
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -231,6 +234,79 @@ def test_reflection_secret_validation_rejects_default_and_short_values():
     settings.platform_admin_totp_encryption_key = "t" * 44
     with pytest.raises(ValueError, match="AUDIT_IP_HMAC_KEY"):
         settings.validate_secret_settings()
+
+
+def _valid_non_development_settings(environment: str = "staging") -> Settings:
+    # Models a complete deployment environment; source is the manager's staging startup gate.
+    return Settings(
+        environment=environment,
+        jwt_secret="j" * 40,
+        audit_ip_hmac_key="a" * 40,
+        audit_subject_hmac_key="b" * 40,
+        platform_admin_jwt_secret="p" * 40,
+        platform_admin_totp_encryption_key=base64.urlsafe_b64encode(b"c" * 32).decode(),
+        platform_admin_recovery_hmac_key="r" * 40,
+        smtp_password="s" * 40,
+        smtp_username="smtp-user",
+        email_sender_backend="smtp",
+        email_from="no-reply@example.com",
+        allowed_origins="https://app.example.com",
+        docs_enabled=environment != "production",
+        allow_public_registration=False,
+        return_invitation_token=False,
+    )
+
+
+def test_valid_staging_and_production_settings_pass_secret_validation():
+    # Models valid startup in staging and production; source is the manager's requirement.
+    for environment in ("staging", "production"):
+        settings = _valid_non_development_settings(environment)
+        settings.validate_production()
+
+
+def test_reflection_secret_validation_does_not_classify_numeric_limits_as_secrets():
+    # Models reflection coverage without false positives; source is the manager's review of config.py:180.
+    settings = _valid_non_development_settings()
+    settings.password_hash_concurrency = 4
+    settings.password_reset_minutes = 30
+    settings.password_reset_max_per_ip = 20
+    settings.password_reset_max_per_email = 5
+    settings.password_reset_window_seconds = 900
+    settings.validate_secret_settings()
+
+
+def test_production_environment_imports_application_successfully():
+    # Models the real process startup gate; source is the manager's staging/production CI requirement.
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENVIRONMENT": "production",
+            "DATABASE_URL": "sqlite:///./production-startup-test.db",
+            "JWT_SECRET": "j" * 40,
+            "AUDIT_IP_HMAC_KEY": "a" * 40,
+            "AUDIT_SUBJECT_HMAC_KEY": "b" * 40,
+            "PLATFORM_ADMIN_JWT_SECRET": "p" * 40,
+            "PLATFORM_ADMIN_TOTP_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"c" * 32).decode(),
+            "PLATFORM_ADMIN_RECOVERY_HMAC_KEY": "r" * 40,
+            "SMTP_USERNAME": "smtp-user",
+            "SMTP_PASSWORD": "s" * 40,
+            "EMAIL_SENDER_BACKEND": "smtp",
+            "EMAIL_FROM": "no-reply@example.com",
+            "ALLOWED_ORIGINS": "https://app.example.com",
+            "DOCS_ENABLED": "false",
+            "ALLOW_PUBLIC_REGISTRATION": "false",
+            "RETURN_INVITATION_TOKEN": "false",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from app.main import app; print(app.title)"],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("password", ["password1234", "Password123!", "P@ssw0rd2026!", "letmein12345"])
