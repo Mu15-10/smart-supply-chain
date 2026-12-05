@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import smtplib
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -187,3 +188,58 @@ def test_transient_failure_backoff_survives_worker_restart(monkeypatch):
     with Session(engine) as db:
         assert db.get(Outbox, event_id) is None
     assert calls == 2
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+@pytest.mark.parametrize("failure", [RuntimeError("sender bug"), UnicodeEncodeError("ascii", "é", 0, 1, "header")])
+def test_unexpected_sender_failure_is_retried_not_left_processing(monkeypatch, failure):
+    # Models an SMTP worker encountering an unexpected sender/encoding failure; source is the manager's review.
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id="tenant-unexpected",
+                event_type="email.send",
+                aggregate_id="aggregate-unexpected",
+                payload={"template": "user_invitation"},
+            )
+        )
+        _invitation(db, "aggregate-unexpected", "tenant-unexpected", "unexpected@example.com")
+        db.commit()
+
+    def fail(_message: OutgoingEmail) -> None:
+        raise failure
+
+    monkeypatch.setattr(main.email_sender, "send", fail)
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        assert event is not None
+        assert event.status == "pending"
+        assert event.attempts == 1
+        assert event.locked_until is None
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_outbox_worker_survives_unexpected_iteration_exception(monkeypatch):
+    # Models a long-lived worker after a process-internal exception; source is the manager's worker review.
+    failures = threading.Event()
+
+    def fail_once() -> None:
+        failures.set()
+        raise RuntimeError("worker iteration failure")
+
+    monkeypatch.setattr(main, "_deliver_email_outbox_once", fail_once)
+    monkeypatch.setattr(main.settings, "email_outbox_poll_seconds", 0.01, raising=False)
+    main.email_outbox_worker_stop.clear()
+    worker = threading.Thread(target=main._email_outbox_worker_loop, daemon=True)
+    worker.start()
+    assert failures.wait(timeout=2)
+    time.sleep(0.03)
+    assert worker.is_alive()
+    main.email_outbox_worker_stop.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()

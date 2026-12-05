@@ -495,6 +495,10 @@ CLIENT_IP_FALLBACK_TOTAL: Counter[str] = Counter()
 AUDIT_WRITE_FAILURE_TOTAL: Counter[str] = Counter()
 PREAUTH_MISSING_TOTAL: Counter[str] = Counter()
 PREAUTH_DROPPED_TOTAL: Counter[str] = Counter()
+EMAIL_OUTBOX_WORKER_FAILURE_TOTAL: Counter[str] = Counter()
+EMAIL_OUTBOX_STUCK_TOTAL: Counter[str] = Counter()
+email_outbox_worker_started = False
+email_outbox_worker_last_success_at: datetime | None = None
 if ENVIRONMENT == "production" and not TRUSTED_PROXY_NETWORKS:
     logger.warning("TRUSTED_PROXY_CIDRS is empty in production; X-Forwarded-For will be ignored")
 try:
@@ -1221,7 +1225,7 @@ def _deliver_email_outbox_once() -> str | None:
             return None
     try:
         email_sender.send(message)
-    except (OSError, smtplib.SMTPException) as exc:
+    except Exception as exc:
         with Session(engine) as db:
             event = db.get(Outbox, event_id)
             if event is not None:
@@ -1259,14 +1263,18 @@ def _dispatch_email_outbox() -> str | None:
 
 
 def _email_outbox_worker_loop() -> None:
+    global email_outbox_worker_last_success_at
     while not email_outbox_worker_stop.wait(settings.email_outbox_poll_seconds):
         try:
             _deliver_email_outbox_once()
-        except (OSError, SQLAlchemyError, RedisError):
+            email_outbox_worker_last_success_at = datetime.now(UTC)
+        except Exception:
+            EMAIL_OUTBOX_WORKER_FAILURE_TOTAL["iteration"] += 1
             logger.exception("Email outbox worker iteration failed")
 
 
 if ENVIRONMENT in {"staging", "production"}:
+    email_outbox_worker_started = True
     threading.Thread(target=_email_outbox_worker_loop, name="email-outbox-worker", daemon=True).start()
 
 
@@ -1396,7 +1404,7 @@ async def health_live():
 
 @app.get("/health/ready")
 async def health_ready():
-    checks = {"database": False, "redis": False}
+    checks = {"database": False, "redis": False, "email_outbox_worker": True}
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
@@ -1409,6 +1417,8 @@ async def health_ready():
             checks["redis"] = True
     except (RedisError, OSError):
         logger.warning("Readiness Redis check failed")
+    if ENVIRONMENT in {"staging", "production"}:
+        checks["email_outbox_worker"] = email_outbox_worker_started and email_outbox_worker_last_success_at is not None
     if not all(checks.values()):
         raise HTTPException(503, {"status": "not_ready", "checks": checks})
     return {"status": "ready", "checks": checks}
