@@ -91,6 +91,7 @@ jobs:
                   cursor.execute("GRANT ALL ON audit_log TO audit_app")
           PY
       - name: Verify append-only audit role protection
+        working-directory: backend
         env:
           AUDIT_ROLE_DATABASE_URL: postgresql+psycopg://audit_app:audit_app@localhost:5432/supply
         run: uv run --locked pytest -s -q tests/test_phase1d_audit_role.py
