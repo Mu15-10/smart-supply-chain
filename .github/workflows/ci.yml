@@ -69,7 +69,7 @@ jobs:
         working-directory: backend
       - run: uv run --locked pytest -s -q . -rs
         working-directory: backend
-      - run: alembic upgrade head && alembic downgrade base && alembic upgrade head && alembic check
+      - run: uv run --locked alembic upgrade head && uv run --locked alembic downgrade base && uv run --locked alembic upgrade head && uv run --locked alembic check
         working-directory: backend
       - name: Create dedicated audit owner and application roles
         working-directory: backend
