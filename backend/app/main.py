@@ -495,6 +495,7 @@ CLIENT_IP_FALLBACK_TOTAL: Counter[str] = Counter()
 AUDIT_WRITE_FAILURE_TOTAL: Counter[str] = Counter()
 PREAUTH_MISSING_TOTAL: Counter[str] = Counter()
 PREAUTH_DROPPED_TOTAL: Counter[str] = Counter()
+PLATFORM_LIMITER_AUDIT_TOTAL: Counter[str] = Counter()
 EMAIL_OUTBOX_WORKER_FAILURE_TOTAL: Counter[str] = Counter()
 EMAIL_OUTBOX_STUCK_TOTAL: Counter[str] = Counter()
 email_outbox_worker_started = False
@@ -1015,6 +1016,9 @@ def _write_platform_audit(
     admin_id: str | None = None,
     subject_email: str | None = None,
 ) -> None:
+    if action == "platform_login_limiter_tripped":
+        _write_platform_limiter_audit_aggregated(request, admin_id=admin_id)
+        return
     try:
         with Session(engine) as db:
             write_audit(
@@ -1032,6 +1036,60 @@ def _write_platform_audit(
     except SQLAlchemyError:
         AUDIT_WRITE_FAILURE_TOTAL[action] += 1
         logger.error("Platform audit write failed", extra={"audit_action": action})
+
+
+def _write_platform_limiter_audit_aggregated(request: Request, *, admin_id: str | None) -> None:
+    """Bound pre-auth limiter audit rows while retaining a distributed counter."""
+    minute = datetime.now(UTC).strftime("%Y%m%d%H%M")
+    subject = admin_id or "anonymous"
+    per_admin_key = limiter_key("audit-platform-limiter", f"{subject}:{minute}")
+    global_key = limiter_key("audit-platform-limiter-cap", minute)
+    try:
+        if rds is None:
+            raise RedisError("redis unavailable")
+        admin_count = int(rds.incr(per_admin_key))
+        if admin_count == 1:
+            rds.expire(per_admin_key, 120)
+        global_count = int(rds.incr(global_key))
+        if global_count == 1:
+            rds.expire(global_key, 120)
+        PLATFORM_LIMITER_AUDIT_TOTAL["blocked"] += 1
+        if global_count > settings.preauth_audit_max_rows_per_minute:
+            PREAUTH_DROPPED_TOTAL["platform_login_limiter_tripped"] += 1
+            summary_key = limiter_key("audit-platform-limiter-summary", minute)
+            if rds.set(summary_key, "1", ex=120, nx=True):
+                with Session(engine) as db:
+                    write_audit(
+                        db,
+                        "preauth_events_dropped",
+                        request=request,
+                        actor_type="anonymous",
+                        details={"result": "platform_limiter_global_cap"},
+                    )
+                    db.commit()
+            return
+        if admin_count != 1:
+            return
+    except (RedisError, OSError, ValueError, TypeError):
+        logger.warning("Platform limiter audit aggregation unavailable")
+        if ENVIRONMENT == "production":
+            return
+    try:
+        with Session(engine) as db:
+            write_audit(
+                db,
+                "platform_login_limiter_tripped",
+                request=request,
+                actor_user_id=admin_id,
+                actor_type="platform_admin" if admin_id else "anonymous",
+                target_type="platform_admin" if admin_id else None,
+                target_id=admin_id,
+                details={"result": "aggregated_minute"},
+            )
+            db.commit()
+    except SQLAlchemyError:
+        AUDIT_WRITE_FAILURE_TOTAL["platform_login_limiter_tripped"] += 1
+        logger.error("Platform limiter audit write failed")
 
 
 def write_pre_auth_audit(

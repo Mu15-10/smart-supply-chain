@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 from sqlalchemy import select
 
 from app import main
@@ -325,6 +326,38 @@ def test_invitation_quota_stops_tenant_without_blocking_another(monkeypatch: pyt
         main._enforce_invitation_quota("tenant-quota-a", "quota-a-2@example.com", actor_id="admin-a")
     assert getattr(error.value, "status_code", None) == 429
     main._enforce_invitation_quota("tenant-quota-b", "quota-b-0@example.com", actor_id="admin-b")
+
+
+@pytest.mark.postgres
+def test_platform_limiter_audit_is_bounded_and_aggregated(monkeypatch: pytest.MonkeyPatch):
+    # Models a distributed pre-auth limiter flood; source is ADR-003 and the manager's review.
+    monkeypatch.setattr(main.settings, "preauth_audit_max_rows_per_minute", 10, raising=False)
+    assert main.rds is not None
+    main.rds.flushdb()
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/platform/auth/login",
+            "headers": [],
+            "client": ("198.51.100.10", 443),
+            "scheme": "https",
+            "server": ("app.example.com", 443),
+        }
+    )
+    admin_id = str(uuid.uuid4())
+    for _ in range(1000):
+        main._write_platform_audit("platform_login_limiter_tripped", request, admin_id=admin_id)
+    from app.main import AuditLog, Session, engine
+
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "platform_login_limiter_tripped",
+                AuditLog.target_id == admin_id,
+            )
+        ).all()
+    assert len(rows) == 1
 
 
 @pytest.mark.parametrize("password", ["password1234", "Password123!", "P@ssw0rd2026!", "letmein12345"])
