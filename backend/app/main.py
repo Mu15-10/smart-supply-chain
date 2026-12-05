@@ -1135,14 +1135,26 @@ def _claim_email_outbox() -> str | None:
             select(Outbox)
             .where(
                 Outbox.event_type == "email.send",
-                Outbox.status == "pending",
-                Outbox.next_attempt_at <= now,
-                (Outbox.locked_until.is_(None) | (Outbox.locked_until < now)),
+                (
+                    (Outbox.status == "pending")
+                    & (Outbox.next_attempt_at <= now)
+                    & (Outbox.locked_until.is_(None) | (Outbox.locked_until < now))
+                )
+                | ((Outbox.status == "processing") & (Outbox.locked_until < now)),
             )
             .order_by(Outbox.created_at)
             .with_for_update(skip_locked=True)
         )
         if event is None:
+            return None
+        if event.status == "processing":
+            EMAIL_OUTBOX_STUCK_TOTAL["lease_expired"] += 1
+        if event.attempts >= settings.email_outbox_max_attempts:
+            event.status = "dead"
+            event.locked_until = None
+            event.last_error = "OUTBOX_LEASE_EXPIRED_MAX_ATTEMPTS"
+            db.commit()
+            logger.error("Email outbox lease expired at retry limit", extra={"event_id": event.id})
             return None
         event.status = "processing"
         event.attempts += 1
@@ -1162,6 +1174,13 @@ def _render_email_intent(db: Session, event: Outbox) -> tuple[OutgoingEmail, str
         if user is None:
             raise ValueError("EMAIL_ACTION_USER_NOT_FOUND")
         raw = secrets.token_urlsafe(48)
+        ttl_minutes = int(
+            payload.get(
+                "ttl_minutes",
+                settings.email_verification_minutes if template == "email_verification" else settings.password_reset_minutes,
+            )
+        )
+        action.expires_at = datetime.now(UTC) + timedelta(minutes=ttl_minutes)
         action.token_hash = hashlib.sha256(raw.encode()).hexdigest()
         return _user_action_email(user.email, template, raw), raw
     if template == "platform_tenant_invitation":
@@ -1169,6 +1188,7 @@ def _render_email_intent(db: Session, event: Outbox) -> tuple[OutgoingEmail, str
         if invitation is None or invitation.used_at is not None:
             raise ValueError("PLATFORM_INVITATION_NOT_FOUND")
         raw = secrets.token_urlsafe(48)
+        invitation.expires_at = datetime.now(UTC) + timedelta(hours=72)
         invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
         return (
             OutgoingEmail(
@@ -1186,6 +1206,7 @@ def _render_email_intent(db: Session, event: Outbox) -> tuple[OutgoingEmail, str
         if user_invitation is None or user_invitation.used_at is not None:
             raise ValueError("USER_INVITATION_NOT_FOUND")
         raw = secrets.token_urlsafe(32)
+        user_invitation.expires_at = datetime.now(UTC) + timedelta(hours=72)
         user_invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
         return (
             OutgoingEmail(
@@ -1470,7 +1491,11 @@ def register(request: Request, x: Register):
             db,
             tenant.id,
             user.id,
-            {"template": "email_verification", "action_id": verification_action_id},
+            {
+                "template": "email_verification",
+                "action_id": verification_action_id,
+                "ttl_minutes": settings.email_verification_minutes,
+            },
         )
         db.commit()
     _dispatch_email_outbox()
@@ -1543,7 +1568,11 @@ def request_password_reset(x: PasswordResetRequestIn, request: Request):
                 db,
                 user.tenant_id,
                 user.id,
-                {"template": "password_reset", "action_id": action_id},
+                {
+                    "template": "password_reset",
+                    "action_id": action_id,
+                    "ttl_minutes": settings.password_reset_minutes,
+                },
             )
             db.commit()
         else:

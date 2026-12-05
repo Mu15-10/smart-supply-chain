@@ -243,3 +243,115 @@ def test_outbox_worker_survives_unexpected_iteration_exception(monkeypatch):
     main.email_outbox_worker_stop.set()
     worker.join(timeout=2)
     assert not worker.is_alive()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_expired_processing_lease_is_reclaimed_and_delivered(monkeypatch):
+    # Models a worker crash after claim and before send; source is the manager's lease-recovery requirement.
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id="tenant-lease",
+                event_type="email.send",
+                aggregate_id="aggregate-lease",
+                payload={"template": "user_invitation"},
+                status="processing",
+                attempts=1,
+                locked_until=datetime.now(UTC) - timedelta(seconds=1),
+                next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        )
+        _invitation(db, "aggregate-lease", "tenant-lease", "lease@example.com")
+        db.commit()
+
+    delivered: list[str] = []
+    monkeypatch.setattr(main.email_sender, "send", lambda message: delivered.append(message.to))
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        assert db.get(Outbox, event_id) is None
+    assert delivered == ["lease@example.com"]
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_expired_processing_lease_at_attempt_limit_is_dead_lettered():
+    # Models a repeatedly crashed worker and bounded retry budget; source is the manager's lease requirement.
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id="tenant-lease-dead",
+                event_type="email.send",
+                aggregate_id="aggregate-lease-dead",
+                payload={"template": "user_invitation"},
+                status="processing",
+                attempts=main.settings.email_outbox_max_attempts,
+                locked_until=datetime.now(UTC) - timedelta(seconds=1),
+                next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        )
+        _invitation(db, "aggregate-lease-dead", "tenant-lease-dead", "lease-dead@example.com")
+        db.commit()
+
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        assert event is not None
+        assert event.status == "dead"
+        assert event.locked_until is None
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_action_token_expiry_starts_when_worker_renders(monkeypatch):
+    # Models delayed delivery after backoff without producing an already-expired token; source is the manager's review.
+    tenant_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    action_id = str(uuid.uuid4())
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        from app.main import EmailActionToken, Tenant, User
+
+        db.add(Tenant(id=tenant_id, code="token-expiry-" + tenant_id[:8], name="Token expiry"))
+        db.add(
+            User(
+                id=user_id,
+                tenant_id=tenant_id,
+                email="token-expiry@example.com",
+                display_name="Token expiry",
+                password_hash="unused",
+                roles=["admin"],
+            )
+        )
+        db.flush()
+        db.add(
+            EmailActionToken(
+                id=action_id,
+                user_id=user_id,
+                tenant_id=tenant_id,
+                purpose="password_reset",
+                token_hash="placeholder-" + action_id.replace("-", ""),
+                expires_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+        )
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id=tenant_id,
+                event_type="email.send",
+                aggregate_id=user_id,
+                payload={"template": "password_reset", "action_id": action_id, "ttl_minutes": 30},
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(main.email_sender, "send", lambda _message: None)
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        action = db.get(main.EmailActionToken, action_id)
+        assert action is not None
+        assert action.expires_at > datetime.now(UTC)
