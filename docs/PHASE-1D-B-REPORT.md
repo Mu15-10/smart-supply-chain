@@ -1,9 +1,9 @@
 # Phase 1-d-b Report — Email Recovery and Platform Administration
 
-- **Status:** Implementation complete; awaiting manager acceptance
+- **Status:** Implementation complete; six-item manager hardening gate closed locally and in CI; awaiting manager acceptance
 - **Scope:** EmailSender abstraction, email verification, password recovery, email invitations, platform-admin trust boundary, TOTP, recovery codes, platform-mediated tenant provisioning, transactional outbox, and second-factor hardening
-- **Commits:** `e579165` (email/recovery), `d6806f5` (platform admin/TOTP), `105f78b` (tenant predicate manifest/classification remediation), `11844b7` (transactional email outbox), `a44e2ea` (platform second-factor limiter, audit events, and reflective settings validation)
-- **CI:** [GitHub Actions run 47533173451](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47533173451) — successful on `a44e2eae83424b11bf3eb06674e8be30ff294df4`
+- **Commits:** `e579165` (email/recovery), `d6806f5` (platform admin/TOTP), `105f78b` (tenant predicate manifest/classification remediation), `11844b7` (transactional email outbox), `a44e2ea` (platform second-factor limiter, audit events, and reflective settings validation), `a17a645` (secret-settings reflection), `46a4790` (worker survival), `d6ad17b` (lease recovery), `192cedc` (distributed invitation quotas), `72d6c53` (pre-auth limiter audit aggregation), and `5c22377` (full-tree Ruff CI gate)
+- **CI:** [GitHub Actions run 47564600857](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47564600857) — successful on `5c22377abed9ce0c52444171ddcc299cc33ecff4`
 
 ## Delivered
 
@@ -67,7 +67,20 @@ INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 No new upgrade operations detected.
 ```
 
-The full suite completed on the same real PostgreSQL/Redis setup as `218 passed, 1 skipped, 4 xfailed`; the four strict xfails are the explicitly deferred password-policy ADR cases. The skipped test is the dedicated database-role proof when the special role-proof URL is not supplied locally. CI supplies the PostgreSQL/Redis services and completed successfully on `a44e2ea`. Ruff, format, mypy, Alembic checks, and the CI security jobs were green in that run.
+The full suite completed on the same real PostgreSQL/Redis setup as `230 passed, 1 skipped, 4 xfailed`; the four strict xfails are the explicitly deferred password-policy ADR cases. The skipped test is the dedicated database-role proof when the special role-proof URL is not supplied locally. CI supplies the PostgreSQL/Redis services and completed successfully on `5c22377`. Ruff, format, mypy, Alembic checks, and the CI security jobs were green in that run.
+
+## Manager hardening closure before 1-d-c
+
+The six requested closure items were implemented as separate commits and verified in order:
+
+1. `a17a645`: reflective settings validation now inspects only textual secret fields, rejects unsafe defaults/short/duplicate secrets, and includes staging/production plus real production-startup regression coverage.
+2. `46a4790`: unexpected sender exceptions are logged with `logger.exception`, counted, classified as transient, and cannot terminate the worker; readiness exposes worker health.
+3. `d6ad17b`: expired `processing` leases are reclaimable, attempts/backoff/dead-letter limits are enforced, stuck rows are counted, and action-token expiry begins at actual rendering.
+4. `192cedc`: distributed tenant/hour/day, user, IP, and recipient invitation quotas apply to tenant and platform invitations, with 429 responses and aggregated audit events.
+5. `72d6c53`: pre-auth platform limiter trips are aggregated per administrator/window, bounded by a global configurable budget, and report dropped-event summaries without one audit row per blocked request.
+6. `5c22377`: Ruff now checks the complete backend tree (`ruff check .` and `ruff format --check .`), while mypy remains scoped to `app`; the six lint findings were fixed with narrow, explained inline exceptions only.
+
+Before the source fixes, the targeted regression cases for the worker, lease recovery, quotas, and audit aggregation were expected to fail on the parent implementation; the pre-fix lint run also reported import-order, line-length, BLE001, and S106 findings. After the fixes, the targeted cases passed and the full real-service run above passed. The final CI run reports every enabled job successful: backend, dependency-audit, frontend, secrets, tenant-manifest-guard, container, and semgrep; the scheduled-only tenant-mutation job was correctly skipped.
 
 ## Known constraints and follow-up gates
 
@@ -78,4 +91,4 @@ The full suite completed on the same real PostgreSQL/Redis setup as `218 passed,
 5. **Global email uniqueness:** email remains globally unique by product decision and is documented as a known constraint.
 6. **Process-local diagnostics:** capturing/logging senders and local counters are test/development facilities; they are not multi-worker delivery or observability guarantees. In particular, fallback/limiter counters are not a multi-worker Prometheus guarantee until the monitoring phase.
 
-**Gate:** This report does not authorize a later phase. Manager acceptance is required after reviewing the evidence and the listed go-live follow-ups, especially bootstrap and TOTP/recovery lifecycle management. No 1-d-c work is started by this report.
+**Gate:** This report does not authorize a later phase. Manager acceptance is required after reviewing the evidence and the listed go-live follow-ups, especially bootstrap and TOTP/recovery lifecycle management. No 1-d-c implementation work is started by this report.
