@@ -222,6 +222,17 @@ def test_default_totp_key_is_rejected_outside_development_and_test():
         settings.validate_production()
 
 
+def test_reflection_secret_validation_rejects_default_and_short_values():
+    # Models the configuration supply-chain boundary; source is the manager's requirement
+    # that every key/secret/password/hmac field is validated automatically by reflection.
+    settings = Settings(environment="staging", jwt_secret="j" * 40)
+    with pytest.raises(ValueError, match="TOTP_ENCRYPTION_KEY"):
+        settings.validate_production()
+    settings.platform_admin_totp_encryption_key = "t" * 44
+    with pytest.raises(ValueError, match="AUDIT_IP_HMAC_KEY"):
+        settings.validate_secret_settings()
+
+
 @pytest.mark.parametrize("password", ["password1234", "Password123!", "P@ssw0rd2026!", "letmein12345"])
 @pytest.mark.xfail(
     strict=True,

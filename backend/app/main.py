@@ -15,7 +15,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, NoReturn
 
 import jwt
 import redis
@@ -873,6 +873,9 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "password_reset_requested": {"result"},
     "password_reset_confirmed": set(),
     "platform_login_succeeded": set(),
+    "platform_login_failed": {"result"},
+    "platform_second_factor_failed": {"result"},
+    "platform_login_limiter_tripped": {"result"},
     "platform_recovery_code_used": set(),
     "platform_tenant_invitation_created": set(),
     "platform_tenant_invitation_resent": set(),
@@ -948,6 +951,32 @@ def write_audit(
             details=_audit_details(action, details),
         )
     )
+
+
+def _write_platform_audit(
+    action: str,
+    request: Request,
+    *,
+    admin_id: str | None = None,
+    subject_email: str | None = None,
+) -> None:
+    try:
+        with Session(engine) as db:
+            write_audit(
+                db,
+                action,
+                request=request,
+                actor_user_id=admin_id,
+                actor_type="platform_admin" if admin_id else "anonymous",
+                target_type="platform_admin" if admin_id else None,
+                target_id=admin_id,
+                subject_email=subject_email,
+                details={"result": "failed"},
+            )
+            db.commit()
+    except SQLAlchemyError:
+        AUDIT_WRITE_FAILURE_TOTAL[action] += 1
+        logger.error("Platform audit write failed", extra={"audit_action": action})
 
 
 def write_pre_auth_audit(
@@ -1642,8 +1671,13 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
     ip = rate_limit_ip(get_client_ip(request))
     ip_key = limiter_key("platform-login-ip", ip)
     admin_key = limiter_key("platform-login-admin-ip", f"{email}:{ip}")
-    check_limit(ip_key, settings.platform_login_max_per_ip)
-    check_limit(admin_key, settings.platform_login_max_per_admin)
+    try:
+        check_limit(ip_key, settings.platform_login_max_per_ip)
+        check_limit(admin_key, settings.platform_login_max_per_admin)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            _write_platform_audit("platform_login_limiter_tripped", request, subject_email=email)
+        raise
     with Session(engine) as db:
         admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.email == email))
         stored_hash = admin.password_hash if admin is not None else DUMMY_PASSWORD_HASH
@@ -1656,6 +1690,21 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
     if not valid or not active or admin_id is None:
         hit_limit(ip_key, settings.platform_login_window_seconds)
         hit_limit(admin_key, settings.platform_login_window_seconds)
+        _write_platform_audit("platform_login_failed", request, admin_id=admin_id, subject_email=email)
+        raise HTTPException(401, "INVALID_CREDENTIALS")
+
+    second_factor_key = limiter_key("platform-second-factor", admin_id)
+    try:
+        check_limit(second_factor_key, settings.platform_second_factor_max)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            _write_platform_audit("platform_login_limiter_tripped", request, admin_id=admin_id)
+        raise
+
+    def second_factor_failed() -> NoReturn:
+        hit_limit(ip_key, settings.platform_login_window_seconds)
+        hit_limit(second_factor_key, settings.platform_second_factor_window_seconds)
+        _write_platform_audit("platform_second_factor_failed", request, admin_id=admin_id)
         raise HTTPException(401, "INVALID_CREDENTIALS")
 
     totp_step: int | None = None
@@ -1664,7 +1713,7 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
         with Session(engine) as db:
             admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
             if admin is None or not admin.is_active:
-                raise HTTPException(401, "INVALID_CREDENTIALS")
+                second_factor_failed()
             try:
                 encoded_secret = _platform_totp_fernet().decrypt(admin.totp_secret_ciphertext.encode())
                 secret = base64.b32decode(encoded_secret + b"=" * (-len(encoded_secret) % 8))
@@ -1672,9 +1721,7 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
                 raise HTTPException(503, "PLATFORM_AUTH_UNAVAILABLE") from None
             totp_step = _matching_totp_step(secret, x.totp_code)
             if totp_step is None or (admin.last_used_totp_step is not None and totp_step <= admin.last_used_totp_step):
-                hit_limit(ip_key, settings.platform_login_window_seconds)
-                hit_limit(admin_key, settings.platform_login_window_seconds)
-                raise HTTPException(401, "INVALID_CREDENTIALS")
+                second_factor_failed()
             admin.last_used_totp_step = totp_step
             write_audit(
                 db,
@@ -1700,9 +1747,7 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
                 .with_for_update()
             )
             if admin is None or not admin.is_active or recovery is None:
-                hit_limit(ip_key, settings.platform_login_window_seconds)
-                hit_limit(admin_key, settings.platform_login_window_seconds)
-                raise HTTPException(401, "INVALID_CREDENTIALS")
+                second_factor_failed()
             recovery.used_at = datetime.now(UTC)
             write_audit(
                 db,
@@ -1715,6 +1760,11 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
             )
             token = _platform_access_token(admin)
             db.commit()
+    if rds:
+        try:
+            rds.delete(second_factor_key)
+        except (RedisError, OSError):
+            logger.warning("Redis second-factor limiter cleanup failed")
     hit_limit(ip_key, settings.platform_login_window_seconds)
     return {"access_token": token, "token_type": "bearer", "scope": "platform_admin"}
 

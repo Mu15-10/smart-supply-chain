@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     platform_login_max_per_ip: int = Field(default=20, gt=0)
     platform_login_max_per_admin: int = Field(default=5, gt=0)
     platform_login_window_seconds: int = Field(default=900, gt=0)
+    platform_second_factor_max: int = Field(default=5, gt=0)
+    platform_second_factor_window_seconds: int = Field(default=900, gt=0)
     platform_admin_recovery_code_count: int = Field(default=10, ge=5, le=20)
 
     @field_validator("environment")
@@ -142,6 +144,34 @@ class Settings(BaseSettings):
             and not ((self.smtp_starttls or self.smtp_implicit_tls) and self.smtp_tls_verify)
         ):
             raise ValueError("SMTP credentials require verified TLS in production")
+        self.validate_secret_settings()
+
+    def validate_secret_settings(self) -> None:
+        """Validate sensitive settings by field name so new secrets cannot bypass the gate."""
+        if self.environment in {"development", "test"}:
+            return
+        sensitive_names = {
+            name
+            for name in type(self).model_fields
+            if any(marker in name.lower() for marker in ("key", "secret", "password", "hmac"))
+            and not name.lower().endswith("_key_id")
+        }
+        values: dict[str, str] = {}
+        for name in sorted(sensitive_names):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                if name == "smtp_password" and not self.smtp_username:
+                    continue
+                raise ValueError(f"{name.upper()} must be configured outside development/test")
+            default = type(self).model_fields[name].default
+            if default not in (None, "") and value == default:
+                raise ValueError(f"{name.upper()} must not use the default outside development/test")
+            if len(value) < 32:
+                raise ValueError(f"{name.upper()} must be at least 32 characters")
+            values[name] = value
+        duplicates = {value for value in values.values() if list(values.values()).count(value) > 1}
+        if duplicates:
+            raise ValueError("Sensitive signing/encryption keys must be distinct")
 
 
 @lru_cache
