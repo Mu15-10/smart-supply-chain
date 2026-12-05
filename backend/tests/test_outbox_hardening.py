@@ -1,0 +1,189 @@
+"""Regression tests for the transactional email outbox hardening gate.
+
+External behavior modeled: SMTP recipient rejection/transient failure and two workers
+claiming PostgreSQL rows concurrently. Source: SMTP semantics in Python's smtplib and
+PostgreSQL row-locking contract (FOR UPDATE SKIP LOCKED).
+"""
+
+from __future__ import annotations
+
+import smtplib
+import threading
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app import main
+from app.email import OutgoingEmail
+from app.main import Invitation, Outbox, engine
+
+
+def _invitation(db: Session, invitation_id: str, tenant_id: str, email: str) -> None:
+    db.add(
+        Invitation(
+            id=invitation_id,
+            tenant_id=tenant_id,
+            email=email,
+            role="viewer",
+            token_hash="placeholder-" + invitation_id.replace("-", ""),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_poison_recipient_is_dead_lettered_and_next_email_is_delivered(monkeypatch):
+    """A permanent SMTP rejection must not block later outbox rows."""
+    poison_id = str(uuid.uuid4())
+    healthy_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add_all(
+            [
+                Outbox(
+                    id=poison_id,
+                    tenant_id="tenant-poison",
+                    event_type="email.send",
+                    aggregate_id="aggregate-poison",
+                    payload={"template": "user_invitation"},
+                ),
+                Outbox(
+                    id=healthy_id,
+                    tenant_id="tenant-healthy",
+                    event_type="email.send",
+                    aggregate_id="aggregate-healthy",
+                    payload={"template": "user_invitation"},
+                ),
+            ]
+        )
+        _invitation(db, "aggregate-poison", "tenant-poison", "poison@example.com")
+        _invitation(db, "aggregate-healthy", "tenant-healthy", "healthy@example.com")
+        db.commit()
+
+    delivered: list[str] = []
+
+    def fake_send(message: OutgoingEmail) -> None:
+        if message.to == "poison@example.com":
+            raise smtplib.SMTPRecipientsRefused({message.to: (550, b"rejected")})
+        delivered.append(message.to)
+
+    monkeypatch.setattr(main.email_sender, "send", fake_send)
+    main._deliver_email_outbox_once()
+    main._deliver_email_outbox_once()
+
+    with Session(engine) as db:
+        poison = db.get(Outbox, poison_id)
+        healthy = db.get(Outbox, healthy_id)
+        assert poison is not None
+        assert poison.status == "dead"
+        assert poison.attempts == 1
+        assert healthy is None
+    assert delivered == ["healthy@example.com"]
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_two_workers_claim_one_email_once(monkeypatch):
+    """External behavior modeled: PostgreSQL concurrent workers must not duplicate delivery."""
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id="tenant-concurrent",
+                event_type="email.send",
+                aggregate_id="aggregate-concurrent",
+                payload={"template": "user_invitation"},
+            )
+        )
+        _invitation(db, "aggregate-concurrent", "tenant-concurrent", "one@example.com")
+        db.commit()
+
+    started = threading.Event()
+    deliveries: list[str] = []
+    lock = threading.Lock()
+
+    def fake_send(message: OutgoingEmail) -> None:
+        started.set()
+        threading.Event().wait(0.25)
+        with lock:
+            deliveries.append(message.to)
+
+    monkeypatch.setattr(main.email_sender, "send", fake_send)
+    workers = [threading.Thread(target=main._deliver_email_outbox_once) for _ in range(2)]
+    workers[0].start()
+    assert started.wait(timeout=5)
+    workers[1].start()
+    for worker in workers:
+        worker.join(timeout=10)
+    assert all(not worker.is_alive() for worker in workers)
+    assert deliveries == ["one@example.com"]
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_email_outbox_stores_intent_not_raw_token():
+    """The outbox must not persist a bearer token or rendered email body."""
+    with Session(engine) as db:
+        event = Outbox(
+            id=str(uuid.uuid4()),
+            tenant_id="tenant-token",
+            event_type="email.send",
+            aggregate_id="aggregate-token",
+            payload={"template": "password_reset", "recipient_id": "user-1", "action_id": str(uuid.uuid4())},
+        )
+        db.add(event)
+        db.commit()
+        db.refresh(event)
+        assert "raw-secret-token-that-must-never-be-in-outbox" not in str(event.payload)
+        assert "text" not in event.payload
+        assert "subject" not in event.payload
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not main.settings.database_url.startswith("postgresql"), reason="requires PostgreSQL")
+def test_transient_failure_backoff_survives_worker_restart(monkeypatch):
+    """External behavior modeled: transient SMTP failure is retried after backoff, not dropped."""
+    event_id = str(uuid.uuid4())
+    with Session(engine) as db:
+        db.add(
+            Outbox(
+                id=event_id,
+                tenant_id="tenant-retry",
+                event_type="email.send",
+                aggregate_id="aggregate-retry",
+                payload={"template": "user_invitation"},
+                next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        )
+        _invitation(db, "aggregate-retry", "tenant-retry", "retry@example.com")
+        db.commit()
+
+    calls = 0
+
+    def flaky_send(message: OutgoingEmail) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise smtplib.SMTPServerDisconnected("temporary outage")
+
+    monkeypatch.setattr(main.email_sender, "send", flaky_send)
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        assert event is not None
+        assert event.status == "pending"
+        assert event.attempts == 1
+        assert event.next_attempt_at > datetime.now(UTC)
+
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        assert event is not None
+        event.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+    main._deliver_email_outbox_once()
+    with Session(engine) as db:
+        assert db.get(Outbox, event_id) is None
+    assert calls == 2

@@ -56,6 +56,14 @@ class Settings(BaseSettings):
     password_reset_max_per_ip: int = Field(default=20, gt=0)
     password_reset_max_per_email: int = Field(default=5, gt=0)
     password_reset_window_seconds: int = Field(default=900, gt=0)
+    email_outbox_max_attempts: int = Field(default=5, ge=1, le=20)
+    email_outbox_base_backoff_seconds: int = Field(default=30, ge=1)
+    email_outbox_max_backoff_seconds: int = Field(default=3600, ge=1)
+    email_outbox_lease_seconds: int = Field(default=300, ge=1)
+    email_outbox_poll_seconds: float = Field(default=5.0, gt=0)
+    invitation_max_per_tenant: int = Field(default=100, gt=0)
+    invitation_max_per_recipient: int = Field(default=3, gt=0)
+    invitation_window_seconds: int = Field(default=3600, gt=0)
     smtp_host: str = "localhost"
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str = ""

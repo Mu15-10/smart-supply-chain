@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app import main
 from app.core.config import Settings
@@ -114,6 +115,15 @@ def test_failed_platform_invitation_delivery_does_not_reserve_code(monkeypatch: 
 
     sender = CapturingEmailSender()
     monkeypatch.setattr(main, "email_sender", sender)
+    # Models the worker restart after the configured transient-error backoff; source is
+    # the SMTP retry contract, so a second worker must not send before next_attempt_at.
+    from app.main import Outbox, Session, engine
+
+    with Session(engine) as db:
+        event = db.scalar(select(Outbox).where(Outbox.aggregate_id == failed.json()["data"]["id"]))
+        assert event is not None
+        event.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
     main._deliver_email_outbox_once()
     assert sender.messages and sender.messages[-1].to == "retry@example.com"
 

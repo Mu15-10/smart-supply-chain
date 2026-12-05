@@ -37,6 +37,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     create_engine,
     select,
@@ -182,11 +183,17 @@ class POLine(Base):
 
 class Outbox(Base):
     __tablename__ = "outbox_events"
+    __table_args__ = (Index("ix_outbox_events_delivery_claim", "status", "next_attempt_at", "locked_until"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(36))
     event_type: Mapped[str] = mapped_column(String(120))
     aggregate_id: Mapped[str] = mapped_column(String(36))
     payload: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
 
 
@@ -306,6 +313,7 @@ password_hash_executor = ThreadPoolExecutor(
     max_workers=settings.password_hash_concurrency, thread_name_prefix="password-hash"
 )
 email_outbox_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="email-outbox")
+email_outbox_worker_stop = threading.Event()
 PASSWORD_HASH_IN_FLIGHT = 0
 PASSWORD_HASH_MAX_IN_FLIGHT = 0
 _password_hash_metrics_lock = threading.Lock()
@@ -729,6 +737,15 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
+def _enforce_invitation_quota(scope: str, recipient: str) -> None:
+    tenant_key = limiter_key("invitation-tenant", scope)
+    recipient_key = limiter_key("invitation-recipient", f"{scope}:{recipient.strip().lower()}")
+    check_limit(tenant_key, settings.invitation_max_per_tenant)
+    check_limit(recipient_key, settings.invitation_max_per_recipient)
+    hit_limit(tenant_key, settings.invitation_window_seconds)
+    hit_limit(recipient_key, settings.invitation_window_seconds)
+
+
 def _current_token_version(user_id: str) -> tuple[int, bool]:
     """Return (version, active) from PostgreSQL, the auth invalidation source of truth."""
     with Session(engine) as db:
@@ -1027,18 +1044,20 @@ def _issue_email_action_token(db: Session, user: User, purpose: str, ttl_minutes
         EmailActionToken.purpose == purpose,
         EmailActionToken.consumed_at.is_(None),
     ).update({"consumed_at": now}, synchronize_session=False)
-    raw = secrets.token_urlsafe(48)
+    # The raw bearer token is generated only by the outbox worker immediately
+    # before delivery; the database stores only a non-usable placeholder hash.
+    action_id = str(uuid.uuid4())
     db.add(
         EmailActionToken(
-            id=str(uuid.uuid4()),
+            id=action_id,
             user_id=user.id,
             tenant_id=user.tenant_id,
             purpose=purpose,
-            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
             expires_at=now + timedelta(minutes=ttl_minutes),
         )
     )
-    return raw
+    return action_id
 
 
 def _user_action_email(email: str, purpose: str, raw_token: str) -> OutgoingEmail:
@@ -1059,7 +1078,7 @@ def _user_action_email(email: str, purpose: str, raw_token: str) -> OutgoingEmai
     )
 
 
-def _queue_email(db: Session, tenant_id: str, aggregate_id: str, message: OutgoingEmail) -> str:
+def _queue_email(db: Session, tenant_id: str, aggregate_id: str, payload: dict) -> str:
     event_id = str(uuid.uuid4())
     db.add(
         Outbox(
@@ -1067,32 +1086,159 @@ def _queue_email(db: Session, tenant_id: str, aggregate_id: str, message: Outgoi
             tenant_id=tenant_id,
             event_type="email.send",
             aggregate_id=aggregate_id,
-            payload={"to": message.to, "subject": message.subject, "text": message.text},
+            payload=payload,
+            status="pending",
+            attempts=0,
+            next_attempt_at=datetime.now(UTC),
         )
     )
     return event_id
 
 
-def _deliver_email_outbox_once() -> None:
+def _claim_email_outbox() -> str | None:
+    now = datetime.now(UTC)
     with Session(engine) as db:
-        event = db.scalar(select(Outbox).where(Outbox.event_type == "email.send").order_by(Outbox.created_at))
+        event = db.scalar(
+            select(Outbox)
+            .where(
+                Outbox.event_type == "email.send",
+                Outbox.status == "pending",
+                Outbox.next_attempt_at <= now,
+                (Outbox.locked_until.is_(None) | (Outbox.locked_until < now)),
+            )
+            .order_by(Outbox.created_at)
+            .with_for_update(skip_locked=True)
+        )
         if event is None:
-            return
-        message = OutgoingEmail(**event.payload)
-        try:
-            email_sender.send(message)
-        except (OSError, smtplib.SMTPException):
-            logger.error("Email outbox delivery failed; event retained", extra={"event_id": event.id})
-            return
-        db.delete(event)
+            return None
+        event.status = "processing"
+        event.attempts += 1
+        event.locked_until = now + timedelta(seconds=settings.email_outbox_lease_seconds)
         db.commit()
+        return event.id
 
 
-def _dispatch_email_outbox() -> None:
+def _render_email_intent(db: Session, event: Outbox) -> tuple[OutgoingEmail, str | None]:
+    payload = event.payload
+    template = payload.get("template")
+    if template in {"email_verification", "password_reset"}:
+        action = db.get(EmailActionToken, payload["action_id"])
+        if action is None:
+            raise ValueError("EMAIL_ACTION_NOT_FOUND")
+        user = db.get(User, action.user_id)
+        if user is None:
+            raise ValueError("EMAIL_ACTION_USER_NOT_FOUND")
+        raw = secrets.token_urlsafe(48)
+        action.token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        return _user_action_email(user.email, template, raw), raw
+    if template == "platform_tenant_invitation":
+        invitation = db.get(PlatformTenantInvitation, event.aggregate_id)
+        if invitation is None or invitation.used_at is not None:
+            raise ValueError("PLATFORM_INVITATION_NOT_FOUND")
+        raw = secrets.token_urlsafe(48)
+        invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        return (
+            OutgoingEmail(
+                to=invitation.email,
+                subject="Create your Madar tenant",
+                text=(
+                    f"Create your tenant with this one-time token: {raw}\n"
+                    f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
+                ),
+            ),
+            raw,
+        )
+    if template == "user_invitation":
+        user_invitation = db.get(Invitation, event.aggregate_id)
+        if user_invitation is None or user_invitation.used_at is not None:
+            raise ValueError("USER_INVITATION_NOT_FOUND")
+        raw = secrets.token_urlsafe(32)
+        user_invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        return (
+            OutgoingEmail(
+                to=user_invitation.email,
+                subject="You have been invited to Madar",
+                text=(
+                    f"Accept your invitation with this one-time token: {raw}\n"
+                    f"Endpoint: {settings.email_base_url}/auth/accept-invitation"
+                ),
+            ),
+            raw,
+        )
+    raise ValueError("EMAIL_TEMPLATE_INVALID")
+
+
+def _permanent_email_error(exc: BaseException) -> bool:
+    return isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError, smtplib.SMTPAuthenticationError))
+
+
+def _deliver_email_outbox_once() -> str | None:
+    event_id = _claim_email_outbox()
+    if event_id is None:
+        return None
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        if event is None:
+            return None
+        try:
+            message, generated_token = _render_email_intent(db, event)
+            db.commit()
+        except (ValueError, KeyError, TypeError) as exc:
+            event.status = "dead"
+            event.last_error = str(exc)[:2000]
+            event.locked_until = None
+            db.commit()
+            logger.error("Email outbox poison message dead-lettered", extra={"event_id": event.id})
+            return None
+    try:
+        email_sender.send(message)
+    except (OSError, smtplib.SMTPException) as exc:
+        with Session(engine) as db:
+            event = db.get(Outbox, event_id)
+            if event is not None:
+                event.last_error = str(exc)[:2000]
+                event.locked_until = None
+                if _permanent_email_error(exc) or event.attempts >= settings.email_outbox_max_attempts:
+                    event.status = "dead"
+                else:
+                    event.status = "pending"
+                    delay = min(
+                        settings.email_outbox_max_backoff_seconds,
+                        settings.email_outbox_base_backoff_seconds * (2 ** (event.attempts - 1)),
+                    )
+                    event.next_attempt_at = datetime.now(UTC) + timedelta(seconds=delay)
+                db.commit()
+        logger.error(
+            "Email outbox delivery failed",
+            extra={"event_id": event_id, "permanent": _permanent_email_error(exc)},
+        )
+        return None
+    with Session(engine) as db:
+        event = db.get(Outbox, event_id)
+        if event is not None:
+            db.delete(event)
+            db.commit()
+    return generated_token
+
+
+def _dispatch_email_outbox() -> str | None:
     if ENVIRONMENT in {"development", "test"}:
-        _deliver_email_outbox_once()
+        return _deliver_email_outbox_once()
     else:
         email_outbox_executor.submit(_deliver_email_outbox_once)
+        return None
+
+
+def _email_outbox_worker_loop() -> None:
+    while not email_outbox_worker_stop.wait(settings.email_outbox_poll_seconds):
+        try:
+            _deliver_email_outbox_once()
+        except (OSError, SQLAlchemyError, RedisError):
+            logger.exception("Email outbox worker iteration failed")
+
+
+if ENVIRONMENT in {"staging", "production"}:
+    threading.Thread(target=_email_outbox_worker_loop, name="email-outbox-worker", daemon=True).start()
 
 
 class StrictInputModel(BaseModel):
@@ -1274,7 +1420,7 @@ def register(request: Request, x: Register):
             roles=["admin"],
         )
         db.add(user)
-        verification_token = _issue_email_action_token(
+        verification_action_id = _issue_email_action_token(
             db, user, "email_verification", settings.email_verification_minutes
         )
         registered_user_id = user.id
@@ -1285,7 +1431,7 @@ def register(request: Request, x: Register):
             db,
             tenant.id,
             user.id,
-            _user_action_email(registered_email, "email_verification", verification_token),
+            {"template": "email_verification", "action_id": verification_action_id},
         )
         db.commit()
     _dispatch_email_outbox()
@@ -1352,16 +1498,21 @@ def request_password_reset(x: PasswordResetRequestIn, request: Request):
         user = db.scalar(select(User).where(User.email == email, User.is_active.is_(True)))
         if user is not None:
             user_email = user.email
-            raw_token = _issue_email_action_token(db, user, "password_reset", settings.password_reset_minutes)
+            action_id = _issue_email_action_token(db, user, "password_reset", settings.password_reset_minutes)
             reset_user_id = user.id
-            _queue_email(db, user.tenant_id, user.id, _user_action_email(user_email, "password_reset", raw_token))
+            _queue_email(
+                db,
+                user.tenant_id,
+                user.id,
+                {"template": "password_reset", "action_id": action_id},
+            )
             db.commit()
         else:
-            raw_token = None
+            action_id = None
             user_email = None
             reset_user_id = None
     write_pre_auth_audit("password_reset_requested", request=request, target_id=reset_user_id)
-    if user_email is not None and raw_token is not None:
+    if user_email is not None and action_id is not None:
         _dispatch_email_outbox()
     return {"data": {"accepted": True}}
 
@@ -1570,8 +1721,8 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
 
 @app.post("/platform/tenants/invitations", status_code=201)
 def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Request):
-    raw = secrets.token_urlsafe(48)
     email = str(x.email).strip().lower()
+    _enforce_invitation_quota("platform", email)
     now = datetime.now(UTC)
     with Session(engine) as db:
         if db.scalar(select(Tenant).where(Tenant.code == x.tenant_code)) is not None:
@@ -1589,7 +1740,7 @@ def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Re
             email=email,
             tenant_code=x.tenant_code,
             tenant_name=x.tenant_name,
-            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
             expires_at=now + timedelta(hours=72),
         )
         db.add(invitation)
@@ -1606,21 +1757,14 @@ def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Re
             db,
             "platform",
             invitation.id,
-            OutgoingEmail(
-                to=email,
-                subject="Create your Madar tenant",
-                text=(
-                    f"Create your tenant with this one-time token: {raw}\n"
-                    f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
-                ),
-            ),
+            {"template": "platform_tenant_invitation"},
         )
         db.commit()
         invitation_id = invitation.id
-    _dispatch_email_outbox()
+    generated_token = _dispatch_email_outbox()
     result = {"id": invitation_id, "email": email, "tenant_code": x.tenant_code, "tenant_name": x.tenant_name}
-    if settings.return_invitation_token:
-        result["token"] = raw
+    if settings.return_invitation_token and generated_token is not None:
+        result["token"] = generated_token
     return {"data": result}
 
 
@@ -1647,7 +1791,6 @@ def list_platform_tenant_invitations():
 
 @app.post("/platform/tenants/invitations/{invitation_id}/resend")
 def resend_platform_tenant_invitation(invitation_id: str, request: Request):
-    raw = secrets.token_urlsafe(48)
     now = datetime.now(UTC)
     with Session(engine) as db:
         invitation = db.scalar(
@@ -1655,7 +1798,8 @@ def resend_platform_tenant_invitation(invitation_id: str, request: Request):
         )
         if invitation is None or invitation.used_at is not None:
             raise HTTPException(404, "RESOURCE_NOT_FOUND")
-        invitation.token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        _enforce_invitation_quota("platform", invitation.email)
+        invitation.token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         invitation.expires_at = now + timedelta(hours=72)
         invitation_tenant_code = invitation.tenant_code
         invitation_tenant_name = invitation.tenant_name
@@ -1675,20 +1819,13 @@ def resend_platform_tenant_invitation(invitation_id: str, request: Request):
             db,
             "platform",
             invitation.id,
-            OutgoingEmail(
-                to=invitation.email,
-                subject="Create your Madar tenant",
-                text=(
-                    f"Create your tenant with this one-time token: {raw}\n"
-                    f"Endpoint: {settings.email_base_url}/platform/tenants/accept-invitation"
-                ),
-            ),
+            {"template": "platform_tenant_invitation"},
         )
         db.commit()
-    _dispatch_email_outbox()
+    generated_token = _dispatch_email_outbox()
     result = {"id": invitation_id, "tenant_code": invitation_tenant_code, "tenant_name": invitation_tenant_name}
-    if settings.return_invitation_token:
-        result["token"] = raw
+    if settings.return_invitation_token and generated_token is not None:
+        result["token"] = generated_token
     return {"data": result}
 
 
@@ -1932,18 +2069,18 @@ def patch_user(user_id: str, x: UserPatch, request: Request, c=Depends(auth)):
 
 @app.post("/auth/invitations", status_code=201)
 def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
-    raw = secrets.token_urlsafe(32)
+    invitation_email = str(x.email).strip().lower()
+    _enforce_invitation_quota(c["tenant_id"], invitation_email)
     with Session(engine) as db:
         invitation = Invitation(
             id=str(uuid.uuid4()),
             tenant_id=c["tenant_id"],
-            email=str(x.email).strip().lower(),
+            email=invitation_email,
             role=x.role,
-            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
             expires_at=datetime.now(UTC) + timedelta(hours=72),
         )
         db.add(invitation)
-        invitation_email = invitation.email
         write_audit(
             db,
             "invitation_created",
@@ -1954,6 +2091,7 @@ def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
             target_id=invitation.id,
             details={"role": invitation.role},
         )
+        _queue_email(db, c["tenant_id"], invitation.id, {"template": "user_invitation"})
         db.commit()
         result = {
             "id": invitation.id,
@@ -1961,22 +2099,9 @@ def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
             "role": invitation.role,
             "expiresAt": invitation.expires_at.isoformat(),
         }
-        if settings.return_invitation_token:
-            result["token"] = raw
-    try:
-        email_sender.send(
-            OutgoingEmail(
-                to=invitation_email,
-                subject="You have been invited to Madar",
-                text=(
-                    f"Accept your invitation with this one-time token: {raw}\n"
-                    f"Endpoint: {settings.email_base_url}/auth/accept-invitation"
-                ),
-            )
-        )
-    except (OSError, smtplib.SMTPException):
-        logger.error("Invitation email delivery failed")
-        raise HTTPException(503, "EMAIL_TEMPORARILY_UNAVAILABLE") from None
+    generated_token = _dispatch_email_outbox()
+    if settings.return_invitation_token and generated_token is not None:
+        result["token"] = generated_token
     return Response(
         content=json.dumps({"data": result}),
         media_type="application/json",
