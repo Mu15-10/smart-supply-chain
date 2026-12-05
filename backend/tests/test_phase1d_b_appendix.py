@@ -309,6 +309,24 @@ def test_production_environment_imports_application_successfully():
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.postgres
+def test_invitation_quota_stops_tenant_without_blocking_another(monkeypatch: pytest.MonkeyPatch):
+    # Models distributed tenant/hour/day/user/IP invitation quotas; source is the manager's review.
+    monkeypatch.setattr(main.settings, "invitation_max_per_tenant", 2, raising=False)
+    monkeypatch.setattr(main.settings, "invitation_max_per_tenant_day", 10, raising=False)
+    monkeypatch.setattr(main.settings, "invitation_max_per_user", 10, raising=False)
+    monkeypatch.setattr(main.settings, "invitation_max_per_ip", 10, raising=False)
+    monkeypatch.setattr(main.settings, "invitation_max_per_recipient", 10, raising=False)
+    for index in range(2):
+        main._enforce_invitation_quota(
+            "tenant-quota-a", f"quota-a-{index}@example.com", actor_id="admin-a", request=None
+        )
+    with pytest.raises(main.HTTPException) as error:
+        main._enforce_invitation_quota("tenant-quota-a", "quota-a-2@example.com", actor_id="admin-a")
+    assert getattr(error.value, "status_code", None) == 429
+    main._enforce_invitation_quota("tenant-quota-b", "quota-b-0@example.com", actor_id="admin-b")
+
+
 @pytest.mark.parametrize("password", ["password1234", "Password123!", "P@ssw0rd2026!", "letmein12345"])
 @pytest.mark.xfail(
     strict=True,

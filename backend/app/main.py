@@ -741,13 +741,63 @@ def hit_limit(key, window=LOGIN_WINDOW_SECONDS):
         logger.warning("Redis limiter write failed")
 
 
-def _enforce_invitation_quota(scope: str, recipient: str) -> None:
-    tenant_key = limiter_key("invitation-tenant", scope)
+def _record_invitation_quota_trip(scope: str, actor_id: str | None, request: Request | None) -> None:
+    """Aggregate invitation-quota audit rows to one row per actor/scope/minute."""
+    minute = datetime.now(UTC).strftime("%Y%m%d%H%M")
+    audit_key = limiter_key("audit-invitation-quota", f"{scope}:{actor_id or 'anonymous'}:{minute}")
+    if rds is not None:
+        try:
+            if not rds.set(audit_key, "1", ex=120, nx=True):
+                return
+        except (RedisError, OSError, ValueError, TypeError):
+            logger.warning("Invitation quota audit aggregation unavailable")
+    try:
+        with Session(engine) as db:
+            write_audit(
+                db,
+                "invitation_quota_exceeded",
+                request=request,
+                actor_user_id=actor_id,
+                actor_type="platform_admin" if scope == "platform" else "tenant_user",
+                tenant_id=None if scope == "platform" else scope,
+                details={"result": "quota_exceeded"},
+            )
+            db.commit()
+    except SQLAlchemyError:
+        AUDIT_WRITE_FAILURE_TOTAL["invitation_quota_exceeded"] += 1
+        logger.error("Invitation quota audit write failed")
+
+
+def _enforce_invitation_quota(
+    scope: str,
+    recipient: str,
+    *,
+    actor_id: str | None = None,
+    request: Request | None = None,
+) -> None:
+    tenant_hour_key = limiter_key("invitation-tenant-hour", scope)
+    tenant_day_key = limiter_key("invitation-tenant-day", scope)
     recipient_key = limiter_key("invitation-recipient", f"{scope}:{recipient.strip().lower()}")
-    check_limit(tenant_key, settings.invitation_max_per_tenant)
-    check_limit(recipient_key, settings.invitation_max_per_recipient)
-    hit_limit(tenant_key, settings.invitation_window_seconds)
-    hit_limit(recipient_key, settings.invitation_window_seconds)
+    user_key = limiter_key("invitation-user", f"{scope}:{actor_id or 'anonymous'}")
+    ip_value = rate_limit_ip(get_client_ip(request)) if request is not None else "unknown"
+    ip_key = limiter_key("invitation-ip", f"{scope}:{ip_value}")
+    limits = (
+        (tenant_hour_key, settings.invitation_max_per_tenant, settings.invitation_window_seconds),
+        (tenant_day_key, settings.invitation_max_per_tenant_day, settings.invitation_day_window_seconds),
+        (user_key, settings.invitation_max_per_user, settings.invitation_window_seconds),
+        (ip_key, settings.invitation_max_per_ip, settings.invitation_window_seconds),
+        (recipient_key, settings.invitation_max_per_recipient, settings.invitation_window_seconds),
+    )
+    try:
+        for key, limit, _window in limits:
+            check_limit(key, limit)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            _record_invitation_quota_trip(scope, actor_id, request)
+            raise HTTPException(429, "INVITATION_QUOTA_EXCEEDED", headers=exc.headers) from None
+        raise
+    for key, _limit, window in limits:
+        hit_limit(key, window)
 
 
 def _current_token_version(user_id: str) -> tuple[int, bool]:
@@ -884,6 +934,7 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "platform_tenant_invitation_created": set(),
     "platform_tenant_invitation_resent": set(),
     "platform_tenant_invitation_cancelled": set(),
+    "invitation_quota_exceeded": {"result"},
     "preauth_events_dropped": {"result"},
 }
 
@@ -1811,7 +1862,8 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
 @app.post("/platform/tenants/invitations", status_code=201)
 def create_platform_tenant_invitation(x: PlatformTenantInvitationIn, request: Request):
     email = str(x.email).strip().lower()
-    _enforce_invitation_quota("platform", email)
+    actor_id = getattr(request.state, "platform_claims", {}).get("sub")
+    _enforce_invitation_quota("platform", email, actor_id=actor_id, request=request)
     now = datetime.now(UTC)
     with Session(engine) as db:
         if db.scalar(select(Tenant).where(Tenant.code == x.tenant_code)) is not None:
@@ -1887,7 +1939,8 @@ def resend_platform_tenant_invitation(invitation_id: str, request: Request):
         )
         if invitation is None or invitation.used_at is not None:
             raise HTTPException(404, "RESOURCE_NOT_FOUND")
-        _enforce_invitation_quota("platform", invitation.email)
+        actor_id = getattr(request.state, "platform_claims", {}).get("sub")
+        _enforce_invitation_quota("platform", invitation.email, actor_id=actor_id, request=request)
         invitation.token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         invitation.expires_at = now + timedelta(hours=72)
         invitation_tenant_code = invitation.tenant_code
@@ -2159,7 +2212,9 @@ def patch_user(user_id: str, x: UserPatch, request: Request, c=Depends(auth)):
 @app.post("/auth/invitations", status_code=201)
 def create_invitation(x: InvitationIn, request: Request, c=Depends(auth)):
     invitation_email = str(x.email).strip().lower()
-    _enforce_invitation_quota(c["tenant_id"], invitation_email)
+    _enforce_invitation_quota(
+        c["tenant_id"], invitation_email, actor_id=c["sub"], request=request
+    )
     with Session(engine) as db:
         invitation = Invitation(
             id=str(uuid.uuid4()),

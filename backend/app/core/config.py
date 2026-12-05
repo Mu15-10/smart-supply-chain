@@ -64,8 +64,12 @@ class Settings(BaseSettings):
     email_outbox_lease_seconds: int = Field(default=300, ge=1)
     email_outbox_poll_seconds: float = Field(default=5.0, gt=0)
     invitation_max_per_tenant: int = Field(default=100, gt=0)
+    invitation_max_per_tenant_day: int = Field(default=500, gt=0)
+    invitation_max_per_user: int = Field(default=50, gt=0)
+    invitation_max_per_ip: int = Field(default=100, gt=0)
     invitation_max_per_recipient: int = Field(default=3, gt=0)
     invitation_window_seconds: int = Field(default=3600, gt=0)
+    invitation_day_window_seconds: int = Field(default=86400, gt=0)
     smtp_host: str = "localhost"
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str = ""
