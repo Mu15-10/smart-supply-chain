@@ -2,8 +2,8 @@
 
 - **الحالة:** التنفيذ المحلي مكتمل؛ ينتظر مراجعة المدير وقبولها.
 - **النطاق:** bootstrap لمرة واحدة، دورة حياة TOTP وrecovery codes، platform logout/token version، تفعيل وتعطيل administrator مع منع تعطيل آخر admin، تغيير كلمة المرور، break-glass CLI، اختبار SMTP بشهادة self-signed، وتثبيت dependency/lock.
-- **Commit التنفيذ:** سيُثبت في سجل Git بعد اعتماد هذا التقرير.
-- **CI:** التشغيل الأول على `bb06756` فشل في خطوة append-only بسبب استخدام الاختبار الخاصية القديمة `pgcode` مع psycopg3 (`RaiseException` يوفّر `sqlstate`). صُحح الاختبار إلى `sqlstate` وأعيد تشغيله محلياً بنجاح؛ رابط التشغيل الأخضر سيُضاف بعد دفع إصلاح الاختبار.
+- **Commits التنفيذ:** `bb0675639e24765db0851f94318f0a69d78d0bb9` (التنفيذ)، ثم `fd41785a589c...` (إصلاح assertion الخاص بـpsycopg3 وتوثيق التشخيص).
+- **CI:** [Foundation CI run 47701774663](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47701774663) — **success** على commit `fd41785a589c...`.
 
 ## ما تم تنفيذه
 
@@ -92,6 +92,6 @@ discovered=26 tested=19 classified=7
 
 - لم أعد تشغيل parent القديم في هذه الجولة أو أدّعي أن كل اختبار vulnerability فشل أمام parent؛ الأدلة السابقة الخاصة بمرحلة 1-د-ب موثقة في تقريرها. الجديد هنا هو اختبارات lifecycle والسباق وSMTP والفشل المحقون، وقد اجتازت بعد الإصلاح.
 - اختبار دور `audit_insert_only` لم يُنفذ محلياً لغياب `AUDIT_ROLE_DATABASE_URL`؛ CI هو المكان المعتمد لهذا الاختبار.
-- التشغيل الأول `bb06756` ليس أخضر؛ فشل فقط بسبب واجهة psycopg3 في assertion، وليس بسبب trigger. بعد التصحيح سيُثبت رابط التشغيل الأخضر الفعلي في النسخة النهائية من التقرير.
+- التشغيل الأول `bb06756` فشل فقط بسبب استخدام `pgcode` مع psycopg3، وليس بسبب trigger. الإصلاح في `fd41785` استخدم `sqlstate`، ثم نجح اختبار الأدوار محلياً ونجح CI الكامل في run `47701774663`.
 - warning الوحيد من dependency هو deprecation في `fastapi.telemetry`/OpenTelemetry، وليس فشلاً في الاختبارات.
 - لم تبدأ 1-هـ أو G1، ولا توجد موافقة ضمنية عليهما. يتوقف العمل هنا بعد هذا التقرير إلى أن يراجع المدير 1-د-ج.
