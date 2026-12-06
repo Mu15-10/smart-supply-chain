@@ -3,7 +3,7 @@
 - **الحالة:** التنفيذ المحلي مكتمل؛ ينتظر مراجعة المدير وقبولها.
 - **النطاق:** bootstrap لمرة واحدة، دورة حياة TOTP وrecovery codes، platform logout/token version، تفعيل وتعطيل administrator مع منع تعطيل آخر admin، تغيير كلمة المرور، break-glass CLI، اختبار SMTP بشهادة self-signed، وتثبيت dependency/lock.
 - **Commit التنفيذ:** سيُثبت في سجل Git بعد اعتماد هذا التقرير.
-- **CI:** لم أرفع commit جديداً بعد هذه الجولة؛ لذلك لا أدّعي رابط CI أخضر. الرابط سيُضاف بعد الدفع وتشغيل GitHub Actions.
+- **CI:** التشغيل الأول على `bb06756` فشل في خطوة append-only بسبب استخدام الاختبار الخاصية القديمة `pgcode` مع psycopg3 (`RaiseException` يوفّر `sqlstate`). صُحح الاختبار إلى `sqlstate` وأعيد تشغيله محلياً بنجاح؛ رابط التشغيل الأخضر سيُضاف بعد دفع إصلاح الاختبار.
 
 ## ما تم تنفيذه
 
@@ -40,7 +40,7 @@ python -m app.cli platform-admin break-glass reset-totp --approval-file <file>
 
 ### 6. تدقيق append-only وdependency
 
-حُدّث `test_phase1d_audit_role.py` ليتحقق من رسالة trigger وSQLSTATE `P0001` عند UPDATE/DELETE/TRUNCATE، ومن رفض دور INSERT-only بـ`42501` عند تزويد URL الدور. أُضيف إنشاء الدور ومنحه INSERT فقط إلى CI. محلياً لم يكن URL الخاص بدور التدقيق مضبوطاً، ولذلك بقي اختبار INSERT-only **skipped** ولم أعتبره نجاحاً محلياً.
+حُدّث `test_phase1d_audit_role.py` ليتحقق من رسالة trigger وSQLSTATE `P0001` عند UPDATE/DELETE/TRUNCATE، ومن رفض دور INSERT-only بـ`42501` عند تزويد URL الدور. أُضيف إنشاء الدور ومنحه INSERT فقط إلى CI. بعد ظهور فشل CI الأول، صُححت قراءة SQLSTATE لتطابق psycopg3، ثم شُغّل الاختبار محلياً بإعداد الأدوار نفسه: `1 passed`. في التشغيل العام الكامل بدون URL الدور بقي الاختبار **skipped**؛ لا أعتبر ذلك دليلاً على نجاح role-proof.
 
 استُبدلت dev dependency من `httpx` إلى `httpx2`، وأُعيد توليد `backend/uv.lock`.
 
@@ -92,6 +92,6 @@ discovered=26 tested=19 classified=7
 
 - لم أعد تشغيل parent القديم في هذه الجولة أو أدّعي أن كل اختبار vulnerability فشل أمام parent؛ الأدلة السابقة الخاصة بمرحلة 1-د-ب موثقة في تقريرها. الجديد هنا هو اختبارات lifecycle والسباق وSMTP والفشل المحقون، وقد اجتازت بعد الإصلاح.
 - اختبار دور `audit_insert_only` لم يُنفذ محلياً لغياب `AUDIT_ROLE_DATABASE_URL`؛ CI هو المكان المعتمد لهذا الاختبار.
-- لا يوجد CI أخضر لهذا commit حتى لحظة كتابة التقرير، ولا أضع رابطاً غير متحقق منه.
+- التشغيل الأول `bb06756` ليس أخضر؛ فشل فقط بسبب واجهة psycopg3 في assertion، وليس بسبب trigger. بعد التصحيح سيُثبت رابط التشغيل الأخضر الفعلي في النسخة النهائية من التقرير.
 - warning الوحيد من dependency هو deprecation في `fastapi.telemetry`/OpenTelemetry، وليس فشلاً في الاختبارات.
 - لم تبدأ 1-هـ أو G1، ولا توجد موافقة ضمنية عليهما. يتوقف العمل هنا بعد هذا التقرير إلى أن يراجع المدير 1-د-ج.
