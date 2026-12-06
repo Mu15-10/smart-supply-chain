@@ -268,7 +268,7 @@ class PlatformAdmin(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     email: Mapped[str] = mapped_column(String(255))
     password_hash: Mapped[str] = mapped_column(String(255))
-    totp_secret_ciphertext: Mapped[str] = mapped_column(String(512))
+    totp_secret_ciphertext: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_used_totp_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
@@ -469,6 +469,83 @@ def _matching_totp_step(secret: bytes, code: str, now: datetime | None = None) -
         if hmac.compare_digest(_totp_code(secret, candidate), code):
             return candidate
     return None
+
+
+def _new_platform_totp() -> tuple[bytes, str]:
+    secret = secrets.token_bytes(20)
+    encoded = base64.b32encode(secret).decode().rstrip("=")
+    return secret, encoded
+
+
+def _new_recovery_codes(count: int | None = None) -> list[str]:
+    return [secrets.token_urlsafe(12) for _ in range(count or settings.platform_admin_recovery_code_count)]
+
+
+def _encrypt_platform_totp(encoded_secret: str) -> str:
+    return _platform_totp_fernet().encrypt(encoded_secret.encode()).decode()
+
+
+def _decrypt_platform_totp(admin: PlatformAdmin) -> bytes:
+    if not admin.totp_secret_ciphertext:
+        raise HTTPException(409, "PLATFORM_TOTP_NOT_ENROLLED")
+    try:
+        encoded_secret = _platform_totp_fernet().decrypt(admin.totp_secret_ciphertext.encode())
+        return base64.b32decode(encoded_secret + b"=" * (-len(encoded_secret) % 8))
+    except (InvalidToken, binascii.Error):
+        raise HTTPException(503, "PLATFORM_AUTH_UNAVAILABLE") from None
+
+
+def _verify_platform_step_up(db: Session, admin: PlatformAdmin, password: str, code: str) -> PlatformAdmin:
+    if admin is None or not admin.is_active:
+        raise HTTPException(401, "UNAUTHENTICATED")
+    try:
+        valid, _ = _verify_password(password, admin.password_hash)
+    except PasswordHashBusy:
+        _auth_busy()
+    if not valid:
+        raise HTTPException(401, "INVALID_CREDENTIALS")
+    if admin.totp_secret_ciphertext:
+        secret = _decrypt_platform_totp(admin)
+        if _matching_totp_step(secret, code) is None:
+            raise HTTPException(401, "SECOND_FACTOR_REQUIRED")
+    else:
+        recovery = db.scalar(
+            select(PlatformAdminRecoveryCode)
+            .where(
+                PlatformAdminRecoveryCode.platform_admin_id == admin.id,
+                PlatformAdminRecoveryCode.code_hash == _recovery_code_hash(code),
+                PlatformAdminRecoveryCode.used_at.is_(None),
+            )
+            .with_for_update()
+        )
+        if recovery is None:
+            raise HTTPException(401, "SECOND_FACTOR_REQUIRED")
+        recovery.used_at = datetime.now(UTC)
+    return admin
+
+
+def _platform_step_up(db: Session, admin_id: str, password: str, code: str) -> PlatformAdmin:
+    admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == admin_id).with_for_update())
+    if admin is None:
+        raise HTTPException(401, "UNAUTHENTICATED")
+    return _verify_platform_step_up(db, admin, password, code)
+
+
+def _replace_platform_recovery_codes(db: Session, admin: PlatformAdmin) -> list[str]:
+    codes = _new_recovery_codes()
+    db.query(PlatformAdminRecoveryCode).filter(
+        PlatformAdminRecoveryCode.platform_admin_id == admin.id,
+        PlatformAdminRecoveryCode.used_at.is_(None),
+    ).update({"used_at": datetime.now(UTC)}, synchronize_session=False)
+    db.add_all(
+        PlatformAdminRecoveryCode(
+            id=str(uuid.uuid4()),
+            platform_admin_id=admin.id,
+            code_hash=_recovery_code_hash(code),
+        )
+        for code in codes
+    )
+    return codes
 
 
 def _recovery_code_hash(code: str) -> str:
@@ -935,6 +1012,16 @@ AUDIT_DETAIL_KEYS_BY_ACTION = {
     "platform_tenant_invitation_created": set(),
     "platform_tenant_invitation_resent": set(),
     "platform_tenant_invitation_cancelled": set(),
+    "platform_admin_bootstrapped": set(),
+    "platform_totp_enrolled": set(),
+    "platform_totp_rotated": set(),
+    "platform_totp_revoked": set(),
+    "platform_recovery_codes_replaced": set(),
+    "platform_logout": set(),
+    "platform_password_changed": set(),
+    "platform_admin_status_changed": {"is_active"},
+    "platform_break_glass": {"reason"},
+    "platform_limiter_lock_cleared": set(),
     "invitation_quota_exceeded": {"result"},
     "preauth_events_dropped": {"result"},
 }
@@ -1056,6 +1143,7 @@ def _write_platform_limiter_audit_aggregated(request: Request, *, admin_id: str 
         PLATFORM_LIMITER_AUDIT_TOTAL["blocked"] += 1
         if global_count > settings.preauth_audit_max_rows_per_minute:
             PREAUTH_DROPPED_TOTAL["platform_login_limiter_tripped"] += 1
+            logger.warning("platform second-factor limiter lock active", extra={"admin_id": admin_id})
             summary_key = limiter_key("audit-platform-limiter-summary", minute)
             if rds.set(summary_key, "1", ex=120, nx=True):
                 with Session(engine) as db:
@@ -1473,6 +1561,23 @@ class PlatformAdminLoginIn(StrictInputModel):
     totp_code: str = Field(min_length=6, max_length=32)
 
 
+class PlatformAdminTOTPIn(StrictInputModel):
+    current_password: str = Field(min_length=10, max_length=128)
+    current_totp_code: str = Field(min_length=6, max_length=64)
+
+
+class PlatformAdminPasswordIn(StrictInputModel):
+    current_password: str = Field(min_length=10, max_length=128)
+    current_totp_code: str = Field(min_length=6, max_length=64)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class PlatformAdminActivationIn(StrictInputModel):
+    current_password: str = Field(min_length=10, max_length=128)
+    current_totp_code: str = Field(min_length=6, max_length=64)
+    is_active: bool
+
+
 class PlatformTenantInvitationIn(StrictInputModel):
     email: EmailStr
     tenant_code: str = Field(min_length=2, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")
@@ -1864,6 +1969,8 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
             admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
             if admin is None or not admin.is_active:
                 second_factor_failed()
+            if not admin.totp_secret_ciphertext:
+                second_factor_failed()
             try:
                 encoded_secret = _platform_totp_fernet().decrypt(admin.totp_secret_ciphertext.encode())
                 secret = base64.b32decode(encoded_secret + b"=" * (-len(encoded_secret) % 8))
@@ -1917,6 +2024,189 @@ def platform_admin_login(x: PlatformAdminLoginIn, request: Request):
             logger.warning("Redis second-factor limiter cleanup failed")
     hit_limit(ip_key, settings.platform_login_window_seconds)
     return {"access_token": token, "token_type": "bearer", "scope": "platform_admin"}
+
+
+def _platform_secret_response(admin: PlatformAdmin, encoded_secret: str, recovery_codes: list[str]) -> dict:
+    issuer = settings.platform_admin_jwt_issuer
+    uri = f"otpauth://totp/{issuer}:{admin.email}?secret={encoded_secret}&issuer={issuer}"
+    return {
+        "admin_id": admin.id,
+        "totp_seed": encoded_secret,
+        "otpauth_uri": uri,
+        "recovery_codes": recovery_codes,
+    }
+
+
+@app.post("/platform/admin/logout")
+def platform_admin_logout(request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        admin = db.scalar(select(PlatformAdmin).where(PlatformAdmin.id == claims["sub"]).with_for_update())
+        if admin is None:
+            raise HTTPException(401, "UNAUTHENTICATED")
+        admin.token_version += 1
+        write_audit(
+            db,
+            "platform_logout",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+    return {"data": {"logged_out": True}}
+
+
+@app.post("/platform/admin/totp/enroll")
+def platform_totp_enroll(x: PlatformAdminTOTPIn, request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        admin = _platform_step_up(db, str(claims["sub"]), x.current_password, x.current_totp_code)
+        if admin.totp_secret_ciphertext:
+            raise HTTPException(409, "PLATFORM_TOTP_ALREADY_ENROLLED")
+        _secret, encoded = _new_platform_totp()
+        admin.totp_secret_ciphertext = _encrypt_platform_totp(encoded)
+        recovery_codes = _replace_platform_recovery_codes(db, admin)
+        write_audit(
+            db,
+            "platform_totp_enrolled",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+        response = _platform_secret_response(admin, encoded, recovery_codes)
+    return {"data": response}
+
+
+@app.post("/platform/admin/totp/rotate")
+def platform_totp_rotate(x: PlatformAdminTOTPIn, request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        admin = _platform_step_up(db, str(claims["sub"]), x.current_password, x.current_totp_code)
+        _secret, encoded = _new_platform_totp()
+        admin.totp_secret_ciphertext = _encrypt_platform_totp(encoded)
+        recovery_codes = _replace_platform_recovery_codes(db, admin)
+        admin.token_version += 1
+        write_audit(
+            db,
+            "platform_totp_rotated",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+        response = _platform_secret_response(admin, encoded, recovery_codes)
+    return {"data": response}
+
+
+@app.post("/platform/admin/totp/revoke")
+def platform_totp_revoke(x: PlatformAdminTOTPIn, request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        admin = _platform_step_up(db, str(claims["sub"]), x.current_password, x.current_totp_code)
+        admin.totp_secret_ciphertext = None
+        db.query(PlatformAdminRecoveryCode).filter(
+            PlatformAdminRecoveryCode.platform_admin_id == admin.id,
+            PlatformAdminRecoveryCode.used_at.is_(None),
+        ).update({"used_at": datetime.now(UTC)}, synchronize_session=False)
+        admin.token_version += 1
+        write_audit(
+            db,
+            "platform_totp_revoked",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+    return {"data": {"revoked": True}}
+
+
+@app.post("/platform/admin/recovery-codes/replace")
+def platform_recovery_codes_replace(x: PlatformAdminTOTPIn, request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        admin = _platform_step_up(db, str(claims["sub"]), x.current_password, x.current_totp_code)
+        recovery_codes = _replace_platform_recovery_codes(db, admin)
+        write_audit(
+            db,
+            "platform_recovery_codes_replaced",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+    return {"data": {"recovery_codes": recovery_codes}}
+
+
+@app.post("/platform/admin/password")
+def platform_admin_change_password(x: PlatformAdminPasswordIn, request: Request):
+    claims = _platform_auth(request)
+    if hmac.compare_digest(x.current_password, x.new_password):
+        raise HTTPException(422, "NEW_PASSWORD_MUST_DIFFER")
+    with Session(engine) as db:
+        admin = _platform_step_up(db, str(claims["sub"]), x.current_password, x.current_totp_code)
+        if password_is_weak(x.new_password, admin.email):
+            raise HTTPException(422, "PASSWORD_TOO_WEAK")
+        try:
+            admin.password_hash = _argon2_hash(x.new_password)
+        except PasswordHashBusy:
+            _auth_busy()
+        admin.token_version += 1
+        write_audit(
+            db,
+            "platform_password_changed",
+            request=request,
+            actor_user_id=admin.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=admin.id,
+        )
+        db.commit()
+    return {"data": {"changed": True}}
+
+
+@app.post("/platform/admins/{admin_id}/status")
+def platform_admin_status(admin_id: str, x: PlatformAdminActivationIn, request: Request):
+    claims = _platform_auth(request)
+    with Session(engine) as db:
+        # Lock the complete small admin set before counting active rows; two concurrent
+        # disable operations therefore cannot both observe the same last-active count.
+        admins = list(db.scalars(select(PlatformAdmin).with_for_update()).all())
+        actor = next((candidate for candidate in admins if candidate.id == str(claims["sub"])), None)
+        if actor is None:
+            raise HTTPException(401, "UNAUTHENTICATED")
+        _verify_platform_step_up(db, actor, x.current_password, x.current_totp_code)
+        target = next((candidate for candidate in admins if candidate.id == admin_id), None)
+        if target is None:
+            raise HTTPException(404, "RESOURCE_NOT_FOUND")
+        if target.is_active and not x.is_active:
+            active_count = sum(candidate.is_active for candidate in admins)
+            if active_count == 1:
+                raise HTTPException(409, "CANNOT_DISABLE_LAST_ACTIVE_PLATFORM_ADMIN")
+        target.is_active = x.is_active
+        target.token_version += 1
+        write_audit(
+            db,
+            "platform_admin_status_changed",
+            request=request,
+            actor_user_id=actor.id,
+            actor_type="platform_admin",
+            target_type="platform_admin",
+            target_id=target.id,
+            details={"is_active": x.is_active},
+        )
+        db.commit()
+    return {"data": {"id": admin_id, "is_active": x.is_active}}
 
 
 @app.post("/platform/tenants/invitations", status_code=201)

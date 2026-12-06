@@ -31,12 +31,26 @@ def test_audit_role_cannot_mutate_even_with_grant_all() -> None:
         )
 
     with role_engine.begin() as connection:
-        with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError) as error:
             connection.execute(text("UPDATE audit_log SET action = 'tampered' WHERE id = :id"), {"id": marker})
+        assert error.value.orig.pgcode == "P0001"
+        assert "audit_log is append-only" in str(error.value.orig)
     with role_engine.begin() as connection:
-        with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError) as error:
             connection.execute(text("DELETE FROM audit_log WHERE id = :id"), {"id": marker})
+        assert error.value.orig.pgcode == "P0001"
+        assert "audit_log is append-only" in str(error.value.orig)
     with role_engine.begin() as connection:
-        with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError) as error:
             connection.execute(text("TRUNCATE audit_log"))
+        assert error.value.orig.pgcode == "P0001"
+
+    insert_only_url = os.environ.get("AUDIT_INSERT_ONLY_DATABASE_URL")
+    if insert_only_url:
+        insert_engine = create_engine(insert_only_url, pool_pre_ping=True)
+        with insert_engine.begin() as connection:
+            with pytest.raises(DBAPIError) as error:
+                connection.execute(text("UPDATE audit_log SET action = 'tampered' WHERE id = :id"), {"id": marker})
+            assert error.value.orig.pgcode == "42501"
+        insert_engine.dispose()
     role_engine.dispose()

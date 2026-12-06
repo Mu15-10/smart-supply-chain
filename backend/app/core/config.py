@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     smtp_starttls: bool = True
     smtp_implicit_tls: bool = False
     smtp_tls_verify: bool = True
+    smtp_ca_file: str = ""
     require_verified_email: bool | None = None
     platform_admin_jwt_secret: str = Field(
         default="CHANGE_ME_TEST_PLATFORM_JWT_SECRET_12345678901234567890", min_length=32

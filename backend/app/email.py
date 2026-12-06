@@ -47,6 +47,11 @@ class SmtpEmailSender(EmailSender):
         email["Subject"] = message.subject
         email.set_content(message.text)
         context = ssl.create_default_context()
+        if self._settings.smtp_ca_file:
+            context.load_verify_locations(cafile=self._settings.smtp_ca_file)
+        if not self._settings.smtp_tls_verify:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
         if self._settings.smtp_implicit_tls:
             smtp: smtplib.SMTP = smtplib.SMTP_SSL(
                 self._settings.smtp_host, self._settings.smtp_port, timeout=10, context=context
