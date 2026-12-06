@@ -11,7 +11,7 @@
 
 ## الفرق بين المرجع والتنفيذ الحالي
 
-التصميم المرجعي يقترح PostgreSQL وMongoDB وKafka وRedis وObject Storage وKubernetes وخدمات bounded contexts منفصلة. التنفيذ الحالي هو FastAPI modular monolith قيد التطوير، يستخدم PostgreSQL وRedis وMongoDB وDocker Compose؛ Kafka وKubernetes وObject Storage وmicroservices وML وRFID/IoT ليست مكونات مكتملة في الفرع الحالي.
+التصميم المرجعي يقترح PostgreSQL وMongoDB وKafka وRedis وObject Storage وKubernetes وخدمات bounded contexts منفصلة. التنفيذ الحالي هو FastAPI modular monolith يستخدم PostgreSQL وRedis وPostgreSQL outbox؛ أزيل MongoDB من runtime في 1-هـ. Kafka وKubernetes وObject Storage وmicroservices وML وRFID/IoT ليست مكونات مكتملة في الفرع الحالي.
 
 المرجع يذكر نطاق MVP ونسخة كاملة لمدة 12 أسبوعاً، لكنه ليس وعداً زمنياً ولا معيار قبول تلقائياً. أي ميزة لا يثبتها كود أو اختبار أو تقرير قبول يجب اعتبارها **مخططة فقط**.
 
@@ -37,5 +37,5 @@
 ## الحالة
 
 - **التصميم:** مرجع قابل للتنفيذ بعد اعتماد القرارات المفتوحة.
-- **التطبيق الحالي:** موجود في المستودع الرئيسي، وآخر وحدة موثقة 1-د-ب بانتظار قبول المدير.
+- **التطبيق الحالي:** موجود في المستودع الرئيسي، و1-د-ج مقبولة نهائياً و1-هـ قيد مراجعة المدير.
 - **النشر الإنتاجي:** لم يُعتمد بعد؛ يلزم استكمال bootstrap والمراقبة وSMTP الخارجي وقرارات البنية والتكاملات.

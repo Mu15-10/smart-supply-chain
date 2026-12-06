@@ -25,9 +25,6 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from pymongo import MongoClient
-from pymongo.database import Database
-from pymongo.errors import PyMongoError
 from redis.exceptions import RedisError
 from sqlalchemy import (
     JSON,
@@ -583,11 +580,6 @@ try:
     rds = redis.from_url(settings.redis_url, decode_responses=True)
 except (RedisError, ValueError, TypeError):
     rds = None
-try:
-    mongo: Database | None = None
-    mongo = MongoClient(settings.mongo_url, serverSelectionTimeoutMS=500).supply_events
-except (PyMongoError, ValueError):
-    mongo = None
 
 
 def enforce_route_policy(request: Request):
@@ -680,20 +672,6 @@ def fastapi_json_response(status_code: int, content: dict, headers: dict[str, st
 def emit(db, tenant_id, event_type, aggregate_id, payload):
     event_id = str(uuid.uuid4())
     db.add(Outbox(id=event_id, tenant_id=tenant_id, event_type=event_type, aggregate_id=aggregate_id, payload=payload))
-    try:
-        if mongo is not None:
-            mongo.events.insert_one(
-                {
-                    "_id": event_id,
-                    "tenantId": tenant_id,
-                    "type": event_type,
-                    "aggregateId": aggregate_id,
-                    "data": payload,
-                    "occurredAt": datetime.now(UTC),
-                }
-            )
-    except (PyMongoError, OSError):
-        logger.warning("Mongo event delivery failed; transactional outbox retained")
     return event_id
 
 

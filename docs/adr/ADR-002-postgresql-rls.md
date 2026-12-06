@@ -2,7 +2,7 @@
 
 ## الحالة
 
-`proposed — prototype completed; no production adoption`
+`accepted as staged decision — prototype completed; no production adoption`
 
 لم يُفعّل RLS على جداول التطبيق الحالية. هذا القرار يحتاج موافقة منفصلة قبل أي migration إنتاجية.
 
@@ -42,8 +42,8 @@ supply_rls_app: NOSUPERUSER, NOBYPASSRLS
 
 | الجدول | قبل RLS: explicit tenant predicate | بعد RLS: policy predicate | Buffers بعد RLS |
 |---|---:|---:|---:|
-| suppliers_probe | 3.067 ms | 2.346 ms | shared hit=80 |
-| inventory_probe | 3.375 ms | 2.316 ms | shared hit=70 |
+| suppliers_probe | 3.116 ms | 2.463 ms | shared hit=80 |
+| inventory_probe | 2.522 ms | 2.344 ms | shared hit=70 |
 
 الأرقام لا تثبت تفوق RLS؛ cache state وحجم البيانات والتشغيل المفرد يمنعان استنتاج نسبة ثابتة. لا بد من benchmark متكرر تحت حمل staging قبل قرار الإنتاج.
 
@@ -58,7 +58,7 @@ supply_rls_app: NOSUPERUSER, NOBYPASSRLS
 
 ## القرار المؤقت
 
-**رفض التفعيل الشامل الآن، مع اعتماد RLS كـdefense-in-depth مرشح للمرحلة التالية بعد prototype إضافي.**
+**رفض التفعيل الشامل الآن، مع اعتماد RLS كـdefense-in-depth staged candidate بعد prototype إضافي.**
 
 التعويض الحالي:
 

@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     database_pool_pre_ping: bool = True
     jwt_secret: str = Field(default="", min_length=32)
     redis_url: str = "redis://localhost:6379/0"
-    mongo_url: str = "mongodb://localhost:27017"
     allowed_origins: str = "http://localhost:5173"
     allowed_hosts: str = "localhost,127.0.0.1"
     docs_enabled: bool = True

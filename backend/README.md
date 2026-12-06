@@ -1,6 +1,6 @@
 # Backend — مدار الإمداد
 
-Backend المشروع هو تطبيق FastAPI واحد يعمل كنواة modular monolith قيد التطوير. يحتوي على حدود Auth وSupplier وInventory وOrder وPlatform Admin، ويستخدم PostgreSQL للبيانات المعاملية، Redis للحالة المؤقتة والـlimits/idempotency، وMongoDB للأحداث الحالية. الحفاظ على مسارات API وأشكال الاستجابات هو شرط أساسي أثناء refactoring.
+Backend المشروع هو تطبيق FastAPI واحد يعمل كنواة modular monolith قيد التطوير. يحتوي على حدود Auth وSupplier وInventory وOrder وPlatform Admin، ويستخدم PostgreSQL للبيانات المعاملية وoutbox الدائم، وRedis للحالة المؤقتة والـlimits/idempotency. أزيل MongoDB؛ ولا توجد side-write خارجية للأحداث. الحفاظ على مسارات API وأشكال الاستجابات هو شرط أساسي أثناء refactoring.
 
 ## المتطلبات
 
@@ -8,7 +8,6 @@ Backend المشروع هو تطبيق FastAPI واحد يعمل كنواة modu
 - `uv`
 - PostgreSQL 16 أو أحدث متوافق
 - Redis 7 أو أحدث
-- MongoDB 7 عند تشغيل المسار الذي يستخدم الأحداث
 - Docker Compose اختياري للتشغيل المحلي الكامل
 
 ## تثبيت مقفل وقابل لإعادة الإنتاج
@@ -29,7 +28,6 @@ cp .env.example .env
 غيّر كل قيم `CHANGE_ME`، خصوصاً:
 
 - `POSTGRES_PASSWORD`, `DATABASE_URL`
-- `MONGO_PASSWORD`, `MONGO_URL`
 - `REDIS_PASSWORD`, `REDIS_URL`
 - `JWT_SECRET`
 - `ALLOWED_ORIGINS`, `ALLOWED_HOSTS`
@@ -43,7 +41,7 @@ docker compose config
 docker compose up --build
 ```
 
-Compose يشغل PostgreSQL وMongoDB وRedis وخدمة migration وأربع نسخ تشغيلية من نفس تطبيق FastAPI:
+Compose يشغل PostgreSQL وRedis وخدمة migration وأربع نسخ تشغيلية من نفس تطبيق FastAPI:
 
 | الخدمة | المنفذ المحلي |
 |---|---:|
@@ -52,7 +50,6 @@ Compose يشغل PostgreSQL وMongoDB وRedis وخدمة migration وأربع ن
 | `inventory` | `8003` |
 | `order` | `8004` |
 | PostgreSQL | `5432` |
-| MongoDB | `27017` |
 | Redis | `6379` |
 
 المنافذ مربوطة على `127.0.0.1`. migration تشغل `alembic upgrade head` قبل الخدمات. لا تعرض قواعد البيانات مباشرة على الإنترنت.
@@ -121,7 +118,7 @@ uv run --locked mypy app --ignore-missing-imports
 uv run --locked pytest -s -q -rs
 ```
 
-الاختبار يطبع dialect قاعدة البيانات في بداية الجلسة. آخر دليل موثق: `218 passed, 1 skipped, 4 xfailed` على PostgreSQL وRedis حقيقيين. الأربع xfails strict تخص سياسة كلمات المرور المتقدمة المؤجلة إلى ADR مستقل.
+الاختبار يطبع dialect قاعدة البيانات في بداية الجلسة. آخر دليل موثق: `238 passed, 1 skipped, 4 xfailed` على PostgreSQL وRedis حقيقيين. الأربع xfails strict تخص سياسة كلمات المرور المتقدمة المؤجلة إلى ADR مستقل.
 
 اختبارات السلوك الخارجي، مثل SMTP وRedis والساعة وtrusted proxy، تحتوي تعليقات توضح ما الذي تحاكيه ومصدر السلوك. اختبارات الثغرات صممت لتفشل قبل الإصلاح ثم تنجح بعده.
 

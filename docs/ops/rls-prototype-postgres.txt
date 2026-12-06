@@ -1,0 +1,163 @@
+Timing is on.
+DO
+Time: 5.077 ms
+DROP SCHEMA
+Time: 0.477 ms
+CREATE SCHEMA
+Time: 0.595 ms
+SET
+Time: 0.056 ms
+CREATE TABLE
+Time: 5.148 ms
+CREATE TABLE
+Time: 3.352 ms
+INSERT 0 10000
+Time: 34.712 ms
+INSERT 0 10000
+Time: 30.801 ms
+CREATE INDEX
+Time: 8.901 ms
+CREATE INDEX
+Time: 8.580 ms
+GRANT
+Time: 0.269 ms
+GRANT
+Time: 0.200 ms
+RESET
+Time: 0.051 ms
+SET
+Time: 0.029 ms
+BEGIN
+Time: 0.041 ms
+SET
+Time: 0.076 ms
+                                                                 QUERY PLAN                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=75.86..75.87 rows=1 width=8) (actual time=3.059..3.062 rows=1 loops=1)
+   Buffers: shared hit=74 read=6
+   ->  Bitmap Heap Scan on suppliers_probe  (cost=4.68..75.73 rows=50 width=0) (actual time=0.260..2.027 rows=5000 loops=1)
+         Recheck Cond: (tenant_id = current_setting('app.tenant_id'::text))
+         Heap Blocks: exact=74
+         Buffers: shared hit=74 read=6
+         ->  Bitmap Index Scan on suppliers_probe_tenant_idx  (cost=0.00..4.66 rows=50 width=0) (actual time=0.228..0.228 rows=5000 loops=1)
+               Index Cond: (tenant_id = current_setting('app.tenant_id'::text))
+               Buffers: shared read=6
+ Planning:
+   Buffers: shared hit=29 read=1
+ Planning Time: 0.343 ms
+ Execution Time: 3.116 ms
+(13 rows)
+
+Time: 4.401 ms
+                                                                 QUERY PLAN                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=68.55..68.56 rows=1 width=8) (actual time=2.494..2.496 rows=1 loops=1)
+   Buffers: shared hit=64 read=6
+   ->  Bitmap Heap Scan on inventory_probe  (cost=4.68..68.42 rows=50 width=0) (actual time=0.177..1.518 rows=5000 loops=1)
+         Recheck Cond: (tenant_id = current_setting('app.tenant_id'::text))
+         Heap Blocks: exact=64
+         Buffers: shared hit=64 read=6
+         ->  Bitmap Index Scan on inventory_probe_tenant_idx  (cost=0.00..4.66 rows=50 width=0) (actual time=0.161..0.161 rows=5000 loops=1)
+               Index Cond: (tenant_id = current_setting('app.tenant_id'::text))
+               Buffers: shared read=6
+ Planning:
+   Buffers: shared hit=15 read=1
+ Planning Time: 0.186 ms
+ Execution Time: 2.522 ms
+(13 rows)
+
+Time: 3.030 ms
+COMMIT
+Time: 0.087 ms
+RESET
+Time: 0.046 ms
+SET
+Time: 0.084 ms
+ALTER TABLE
+Time: 0.587 ms
+ALTER TABLE
+Time: 0.225 ms
+CREATE POLICY
+Time: 0.606 ms
+ALTER TABLE
+Time: 0.177 ms
+ALTER TABLE
+Time: 0.198 ms
+CREATE POLICY
+Time: 0.193 ms
+RESET
+Time: 0.054 ms
+SET
+Time: 0.062 ms
+BEGIN
+Time: 0.032 ms
+SET
+Time: 0.061 ms
+                                                                 QUERY PLAN                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=75.86..75.87 rows=1 width=8) (actual time=2.434..2.436 rows=1 loops=1)
+   Buffers: shared hit=80
+   ->  Bitmap Heap Scan on suppliers_probe  (cost=4.68..75.73 rows=50 width=0) (actual time=0.129..1.540 rows=5000 loops=1)
+         Recheck Cond: (tenant_id = current_setting('app.tenant_id'::text, true))
+         Heap Blocks: exact=74
+         Buffers: shared hit=80
+         ->  Bitmap Index Scan on suppliers_probe_tenant_idx  (cost=0.00..4.66 rows=50 width=0) (actual time=0.108..0.109 rows=5000 loops=1)
+               Index Cond: (tenant_id = current_setting('app.tenant_id'::text, true))
+               Buffers: shared hit=6
+ Planning:
+   Buffers: shared hit=5
+ Planning Time: 0.127 ms
+ Execution Time: 2.463 ms
+(13 rows)
+
+Time: 2.886 ms
+                                                                 QUERY PLAN                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=68.55..68.56 rows=1 width=8) (actual time=2.320..2.321 rows=1 loops=1)
+   Buffers: shared hit=70
+   ->  Bitmap Heap Scan on inventory_probe  (cost=4.68..68.42 rows=50 width=0) (actual time=0.130..1.434 rows=5000 loops=1)
+         Recheck Cond: (tenant_id = current_setting('app.tenant_id'::text, true))
+         Heap Blocks: exact=64
+         Buffers: shared hit=70
+         ->  Bitmap Index Scan on inventory_probe_tenant_idx  (cost=0.00..4.66 rows=50 width=0) (actual time=0.116..0.116 rows=5000 loops=1)
+               Index Cond: (tenant_id = current_setting('app.tenant_id'::text, true))
+               Buffers: shared hit=6
+ Planning:
+   Buffers: shared hit=4
+ Planning Time: 0.108 ms
+ Execution Time: 2.344 ms
+(13 rows)
+
+Time: 2.761 ms
+ suppliers_visible | inventory_visible 
+-------------------+-------------------
+              5000 |              5000
+(1 row)
+
+Time: 1.639 ms
+COMMIT
+Time: 0.058 ms
+RESET
+Time: 0.037 ms
+SET
+Time: 0.031 ms
+BEGIN
+Time: 0.023 ms
+SET
+Time: 0.051 ms
+ suppliers_visible | inventory_visible 
+-------------------+-------------------
+              5000 |              5000
+(1 row)
+
+Time: 3.640 ms
+COMMIT
+Time: 0.141 ms
+RESET
+Time: 0.051 ms
+DROP SCHEMA
+Time: 5.203 ms
+DROP ROLE
+Time: 0.550 ms
+DROP ROLE
+Time: 0.246 ms

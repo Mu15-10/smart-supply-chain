@@ -61,7 +61,7 @@ npm audit --audit-level=high
 
 ## ما ينقص للعرض الإنتاجي
 
-- نشر Backend وقواعد PostgreSQL/Redis/MongoDB أو قرار إزالة MongoDB.
+- نشر Backend وقواعد PostgreSQL/Redis؛ MongoDB أزيل من runtime في المرحلة 1-هـ.
 - HTTPS وCORS وCSP وorigin lockdown.
 - تدفق login/invitation حقيقي مربوط بالـAPI والتحقق من حالات 401/403/404.
 - اختبارات E2E للواجهة مع API تجريبي.

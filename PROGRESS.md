@@ -2,17 +2,17 @@
 
 ## Current gate
 
-- Phase: `1-c` — multi-tenant isolation and authorization hardening
+- Phase: `1-e` — RLS decision, MongoDB removal, and supply-chain integrity
 - Branch: `hardening/phase-0`
-- Status: `in progress; phase 1-c technically verified locally and on GitHub, pending written manager acceptance`
-- Last verified commit: `8c7f7c7`
+- Status: `1-d-c accepted; 1-e implementation complete locally, pending written manager acceptance; G1 not started`
+- Last verified commit: `3226035`
 
 ## Decisions
 
 - Multi-tenant SaaS for distribution and trading companies in Saudi Arabia first.
 - Arabic/RTL first; country packs will make currency, tax, locale and timezone configurable.
 - Production public registration is disabled; development may enable it.
-- MongoDB is planned for removal after the foundation gate; no removal is performed in 1-b-fix.
+- MongoDB was removed from runtime in 1-e; PostgreSQL outbox is the durable event source.
 - Modular monolith with one API and a separate worker is the target architecture.
 - MIT license is used as the default for this public repository.
 
@@ -29,11 +29,11 @@
 - [done] 1-b trusted proxy CIDR/XFF remediation, refresh-family logout/reuse hardening, and staging acceptance criteria
 - [done-local] 1-c central policy enforcement, generated route/role matrix, HTTP mass-assignment matrix, mixed-ownership BOLA, and mutation proof
 - [done-local] 1-c Redis/idempotency audit and RLS prototype with ADR-002 recommendation
-- [done-verified] 1-c GitHub CI green on `8c7f7c7` (run `46024088025`)
-- [open] 1-c written manager acceptance; no 1-d before approval
+- [done-verified] 1-d-c platform-admin lifecycle, bootstrap, TOTP, SMTP, and break-glass CI green on run `47702061736`
+- [doing] 1-e RLS staged decision, MongoDB removal, SBOM, image digests, and threat model
 
 ## Open decisions
 
 - Production provider and budget remain deployment decisions after measured staging results.
-- Password hashing migration, PostgreSQL RLS, token versions and MFA remain future units.
+- Global PostgreSQL RLS remains deferred by ADR-002; token versions, MFA, and platform-admin lifecycle are implemented.
 - Retention and PDPL assumptions require legal review before go-live.

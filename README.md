@@ -2,13 +2,13 @@
 
 منصة SaaS متعددة العملاء لإدارة سلسلة التوريد والتوزيع والمخازن. المشروع يستهدف شركات التوزيع والتجارة التي تحتاج إلى إدارة الموردين والمنتجات والمستودعات والمخزون وأوامر الشراء، مع واجهة عربية RTL، عزل قوي بين العملاء، وصلاحيات تشغيلية قابلة للتوسع.
 
-> **الحالة الحالية:** الأساس البرمجي ووحدات العزل والصلاحيات وأمن الحسابات والبريد الإداري منفذة ومتحقق منها على PostgreSQL وRedis حقيقيين. آخر وحدة منفذة هي 1-د-ب، وهي **بانتظار قبول المدير**. لم تبدأ 1-د-ج التالية بعد.
+> **الحالة الحالية:** الأساس البرمجي ووحدات العزل والصلاحيات وأمن الحسابات والبريد الإداري وplatform-admin lifecycle منفذة ومتحقق منها على PostgreSQL وRedis حقيقيين. 1-د-ج مقبولة نهائياً، و1-هـ قيد التنفيذ؛ لم يبدأ G1.
 
 ## ماذا يحتوي المستودع؟
 
 | المسار | المحتوى |
 |---|---|
-| `backend/` | تطبيق FastAPI، نماذج SQLAlchemy، Alembic، PostgreSQL، Redis، MongoDB، Docker Compose واختبارات API والأمن. |
+| `backend/` | تطبيق FastAPI، نماذج SQLAlchemy، Alembic، PostgreSQL، Redis، Docker Compose واختبارات API والأمن. |
 | `dashboard/` | لوحة React/Vite عربية RTL. الوضع الافتراضي Demo، مع إعدادات للربط بالـAPI الحقيقي. |
 | `docs/` | العمارة، API، runbook، تقارير المراحل، ADRs، تدقيق Redis والعزل، وأدلة البناء. |
 | `scripts/` | benchmark لكلمات المرور، تدقيق mutation لعزل العملاء، وprototype لـ PostgreSQL RLS. |
@@ -43,7 +43,7 @@
 ```bash
 cd backend
 cp .env.example .env
-# غيّر كل CHANGE_ME، خصوصاً كلمات مرور PostgreSQL/MongoDB/Redis وJWT_SECRET
+# غيّر كل CHANGE_ME، خصوصاً كلمات مرور PostgreSQL/Redis وJWT_SECRET
 # راجع القيم قبل أي تشغيل مشترك
 
 docker compose config
@@ -57,7 +57,6 @@ docker compose up --build
 - Inventory: `http://localhost:8003`
 - Order: `http://localhost:8004`
 - PostgreSQL: `127.0.0.1:5432`
-- MongoDB: `127.0.0.1:27017`
 - Redis: `127.0.0.1:6379`
 
 الخدمات الأربع تشغّل حالياً نفس تطبيق FastAPI مع متغير `SERVICE` للتوافق التشغيلي؛ لا تُعامل كخدمات مستقلة ذات كود منفصل بعد.
@@ -146,7 +145,7 @@ ADR-003 معتمد. سجل التدقيق append-only على PostgreSQL عبر p
 
 ```text
 [test-bootstrap] database dialect: postgresql
-218 passed, 1 skipped, 4 xfailed
+238 passed, 1 skipped, 4 xfailed
 ```
 
 - `ruff check`: ناجح.
@@ -182,18 +181,23 @@ ADR-003 معتمد. سجل التدقيق append-only على PostgreSQL عبر p
 - [Runbook](docs/RUNBOOK.md)
 - [تقرير 1-د-أ](docs/PHASE-1D-A-REPORT.md)
 - [تقرير 1-د-ب](docs/PHASE-1D-B-REPORT.md)
+- [تقرير 1-د-ج](docs/PHASE-1D-C-REPORT.md)
+- [تقرير 1-هـ](docs/PHASE-1E-REPORT.md)
 - [تقرير 1-ج](docs/PHASE-1C-REPORT.md)
 - [تقرير 0](docs/PHASE-0-REPORT.md)
 - [الأمن](docs/SECURITY.md)
 - [تغييرات الأمن](SECURITY-CHANGES.md)
 - [ADR-001: Trusted Proxy](docs/adr/ADR-001-trusted-proxy-cidrs.md)
 - [ADR-003: Append-only Audit Log](docs/adr/ADR-003-append-only-audit-log.md)
+- [ADR-002: PostgreSQL RLS](docs/adr/ADR-002-postgresql-rls.md)
+- [Threat Model](docs/THREAT-MODEL.md)
+- [Supply-chain SBOM and image digests](docs/supply-chain/IMAGE-DIGESTS.md)
 - [تدقيق Redis والعزل](docs/REDIS-TENANT-AUDIT.md)
 - [تدقيق tenant predicates](docs/TENANT-MUTATION-AUDIT.md)
 
 ## النشر
 
-المستودع عام، لكن هذا لا يعني أن النشر الإنتاجي جاهز تلقائياً. قبل النشر يجب توفير PostgreSQL وRedis وMongoDB أو إزالة MongoDB بعد قرار معماري، إدارة secrets، HTTPS، origin lockdown، trusted proxy CIDRs، SMTP provider، backup/restore، logging/monitoring، وrunbook تشغيلي. لا تُنشئ image digests من التخمين؛ يجب تثبيتها بعد التحقق من registry الفعلي.
+المستودع عام، لكن هذا لا يعني أن النشر الإنتاجي جاهز تلقائياً. يعتمد runtime المعتمد على PostgreSQL وRedis فقط؛ الأحداث تخرج من PostgreSQL outbox، وأزيل MongoDB من التطبيق وCompose وdependency. قبل النشر يجب توفير إدارة secrets، HTTPS، origin lockdown، trusted proxy CIDRs، SMTP provider، backup/restore، logging/monitoring، وrunbook تشغيلي. لا تُنشئ image digests من التخمين؛ يجب تثبيتها بعد التحقق من registry الفعلي.
 
 ## الترخيص
 
