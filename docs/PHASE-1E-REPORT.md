@@ -3,7 +3,8 @@
 - **الحالة:** تنفيذ 1-هـ مكتمل محلياً؛ ينتظر مراجعة المدير.
 - **النطاق:** قرار PostgreSQL RLS مع prototype محدود، إزالة MongoDB من runtime، SBOM، image digests، وthreat model.
 - **G1:** لم يبدأ.
-- **CI:** سيُضاف الرابط بعد الدفع وتشغيل CI على commit هذا التقرير؛ لا أدّعي رابطاً أخضر قبل تحقق فعلي.
+- **Commit التنفيذ:** `25bfd80d2a9eb9989137d3fd2d642ea8564ab94d`.
+- **CI:** [Foundation CI run 47703618281](https://github.com/Mu15-10/smart-supply-chain/actions/runs/47703618281) — **success** على commit `25bfd80`.
 
 ## 1. قرار RLS
 
